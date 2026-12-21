@@ -352,8 +352,10 @@ async function collectAllInner(opts) {
   // 各标签分组名提前取好：判断「勾选监控网页」时要按账号键（g:<分组名> / a:<户ID>）在 /moncfg 里查
   let gtitleMap = {};
   try { gtitleMap = await fetchGroupTitleMap(qc); } catch (_) {}
+  const liveTabIds = new Set(qc.map(t => t.id));
 
-  // 直播间设置「勾选监控网页」：该账号勾选列表为空 = 不限制（刷新全部监控页）；否则只处理勾选的网页
+  // 直播间设置「勾选监控网页」：该账号勾选列表为空 = 不限制（刷新全部监控页）；否则只处理勾选的网页。
+  // 条目可以是页面 URL 键（整条网址生效）或「URL键@t标签号」（同网址多开时只勾这一个标签，按网页区分）。
   let mcfg = {};
   try { mcfg = await getMonCfg(bid); } catch (_) {}
   const tickedOf = (x) => {
@@ -362,7 +364,18 @@ async function collectAllInner(opts) {
       const ac = tabAcctOf(x.t, x.pr || {}, gt).key;
       const ks = (mcfg && Array.isArray(mcfg[ac])) ? mcfg[ac] : null;
       if (!ks || !ks.length) return true;
-      return ks.includes(pageUrlKey(x.t.url));
+      const k = pageUrlKey(x.t.url);
+      for (const e of ks) {
+        const s = String(e || '');
+        const i = s.indexOf('@t');
+        const kk = i < 0 ? s : s.slice(0, i);
+        if (kk !== k) continue;
+        if (i < 0) return true;                          // 整条网址勾选
+        const tid = Number(s.slice(i + 2));
+        if (tid === x.t.id) return true;                 // 精确勾了这个标签
+        if (!liveTabIds.has(tid)) return true;           // 当时勾的标签已不存在（浏览器重启 / 标签关闭）→ 按整条网址生效
+      }
+      return false;
     } catch (_) { return true; }
   };
 
@@ -681,24 +694,29 @@ async function handleOpen(cmd) {
   const qc = tabs.filter(t => t.url && t.url.includes(HOST));
   const aavid = String(cmd.aavid || '');
   let target = null;
-  // ① 之前监控的标签还在 → 直接激活
-  if (cmd.tab_id != null) target = qc.find(t => t.id === cmd.tab_id) || null;
-  // ② 同一千川户的投放管理 / 调控页还在 → 激活它
-  if (!target && aavid) {
-    target = qc.find(t => {
-      const u = t.url || '';
-      return u.indexOf('aavid=' + aavid) !== -1 && /\/uni-prom(\/detail)?(\?|$)/.test(u);
-    }) || null;
+  if (cmd.exact_url) {
+    // 「绑定直播间网址后跳转」：只找同一网址的标签（任意千川页面都行）；没有就在下面新开这个网址
+    target = tabs.find(t => (t.url || '').split('#')[0] === url.split('#')[0]) || null;
+  } else {
+    // ① 之前监控的标签还在 → 直接激活
+    if (cmd.tab_id != null) target = qc.find(t => t.id === cmd.tab_id) || null;
+    // ② 同一千川户的投放管理 / 调控页还在 → 激活它
+    if (!target && aavid) {
+      target = qc.find(t => {
+        const u = t.url || '';
+        return u.indexOf('aavid=' + aavid) !== -1 && /\/uni-prom(\/detail)?(\?|$)/.test(u);
+      }) || null;
+    }
+    // ③ 同一地址
+    if (!target) target = qc.find(t => (t.url || '').split('#')[0] === url) || null;
   }
-  // ③ 同一地址
-  if (!target) target = qc.find(t => (t.url || '').split('#')[0] === url) || null;
   let tabId = null, winId = null;
   if (target) {
     tabId = target.id; winId = target.windowId;
     try { await chrome.tabs.update(tabId, { active: true }); } catch (_) {}
     const tu = target.url || '';
-    // 现存标签若不是「该账号的调控页」，让它直接打开保存的监控地址
-    if (!/\/uni-prom(\/detail)?(\?|$)/.test(tu) || (aavid && tu.indexOf('aavid=' + aavid) === -1)) {
+    // 现存标签若不是「该账号的调控页」，让它直接打开保存的监控地址（「绑定网址跳转」模式不动网址）
+    if (!cmd.exact_url && (!/\/uni-prom(\/detail)?(\?|$)/.test(tu) || (aavid && tu.indexOf('aavid=' + aavid) === -1))) {
       try { await chrome.tabs.update(tabId, { url }); } catch (_) {}
     }
   } else {
@@ -710,7 +728,7 @@ async function handleOpen(cmd) {
       const t = await chrome.tabs.create(opt);
       tabId = t.id; winId = t.windowId;
     } catch (e) {
-      postAck({ seq: cmd.seq, ok: false, action: 'open', opened: false, focused: false,
+      postAck({ seq: cmd.seq, ok: false, action: 'open', jump: !!cmd.exact_url, opened: false, focused: false,
                 reason: 'create-failed', name: cmd.name || '', title: String(e) });
       return;
     }
@@ -718,7 +736,7 @@ async function handleOpen(cmd) {
   let fw = { focused: false, state: '' };
   try { fw = await focusWindow(winId, cmd.maximized !== false); } catch (_) {}
   postAck({
-    seq: cmd.seq, ok: true, action: 'open', opened: true,
+    seq: cmd.seq, ok: true, action: 'open', jump: !!cmd.exact_url, opened: true,
     focused: !!fw.focused, maximized: fw.state === 'maximized', winState: fw.state || '',
     name: cmd.name || '', title: url
   });
@@ -810,6 +828,30 @@ async function handleCommand(cmd) {
     return;
   }
   if (cmd.action === 'open') { await handleOpen(cmd); return; }
+  // 直播间设置 → 点某个被标记的监控网页：切到那个标签并把它所在窗口置前（不刷新、不改动页面）
+  if (cmd.action === 'activate') {
+    let t = null;
+    try { t = await chrome.tabs.get(cmd.tab_id); } catch (_) {}
+    if (!t) {
+      // 标签可能被关闭 / 换了 id：按网址在本浏览器里找同网址标签
+      try {
+        const all = await chrome.tabs.query({});
+        const u0 = String(cmd.url || '').split('#')[0];
+        t = (u0 && all.find(x => (x.url || '').split('#')[0] === u0)) || null;
+      } catch (_) {}
+    }
+    if (!t) {
+      postAck({ seq: cmd.seq, ok: false, action: 'activate', focused: false, tab_id: cmd.tab_id,
+                name: cmd.name || '', title: cmd.url || '', reason: 'tab-closed' });
+      return;
+    }
+    try { await chrome.tabs.update(t.id, { active: true }); } catch (_) {}
+    let fw = { focused: false, state: '' };
+    try { fw = await focusWindow(t.windowId, false); } catch (_) {}
+    postAck({ seq: cmd.seq, ok: true, action: 'activate', focused: !!fw.focused, tab_id: t.id,
+              name: cmd.name || '', title: String(cmd.url || t.url || '').slice(0, 200), winState: fw.state || '' });
+    return;
+  }
   if (cmd.action !== 'focus') return;
   let tabs = [];
   try { tabs = await chrome.tabs.query({}); } catch (_) {}

@@ -161,7 +161,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.11.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.11.1'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -177,7 +177,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.11.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.11.1'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -976,8 +976,9 @@ def enqueue_sync(browser_id='', monitor_key='', hits=None, red_pct=None, orange_
     return cmd
 
 
-def enqueue_open(mon, url):
-    """点击「开始监控」：让该账号所在浏览器的扩展打开（或激活）调控页标签。"""
+def enqueue_open(mon, url, exact=False):
+    """点击「开始监控」/ 绑定网址后跳转：让该账号所在浏览器的扩展打开（或激活）网址标签。
+    exact=True（绑定网址后跳转）：只找同一网址的标签，没有就新开这个网址，不替换成别的调控页。"""
     with lock:
         store['cmd_seq'] += 1
         cmd = {
@@ -988,7 +989,27 @@ def enqueue_open(mon, url):
             'aavid': mon.get('aavid') or '',
             'name': mon.get('name') or '',
             'url': url,
+            'exact_url': bool(exact),
             'tab_id': _pick_tab_from_mon(mon),
+        }
+        store['commands'].append(cmd)
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+    return cmd
+
+
+def enqueue_activate(tab_id, browser_id='', monitor_key='', url='', name=''):
+    """直播间设置里点某张被标记的监控网页：只让该网页所在浏览器的扩展切到那个标签并置前（不刷新、不改动页面）。"""
+    with lock:
+        store['cmd_seq'] += 1
+        cmd = {
+            'seq': store['cmd_seq'], 'action': 'activate', 'ts': time.time(),
+            'fullscreen': False, 'maximized': False,
+            'browserId': browser_id or '',
+            'monitor': monitor_key or '',
+            'name': name or '',
+            'url': url or '',
+            'tab_id': tab_id,
         }
         store['commands'].append(cmd)
         store['commands'] = [c for c in store['commands']
@@ -3640,12 +3661,28 @@ class Handler(BaseHTTPRequestHandler):
             name = payload.get('name') or ''
             title = payload.get('title') or ''
             if payload.get('action') == 'open':
-                if payload.get('opened'):
+                if payload.get('jump'):
+                    if payload.get('opened'):
+                        log('扩展已跳转到绑定网址：%s%s' % (title or name or '网址',
+                            '（浏览器已最大化）' if payload.get('maximized') else ''))
+                    else:
+                        log('扩展跳转绑定网址失败：%s（%s）'
+                            % (title or name or '', payload.get('reason') or '未知原因'))
+                elif payload.get('opened'):
                     log('扩展已打开监控页：%s%s' % (name or title or '调控页',
                         '（浏览器已最大化）' if payload.get('maximized') else ''))
                 else:
                     log('扩展打开监控页失败：%s（%s）'
                         % (name or '', payload.get('reason') or payload.get('title') or '未知原因'))
+            elif payload.get('action') == 'activate':
+                if payload.get('ok'):
+                    log('扩展已跳转到指定监控网页：%s（标签 #%s%s）'
+                        % (name or (title or '监控网页')[:70], payload.get('tab_id') or '',
+                           '，浏览器已置前' if payload.get('focused') else ''))
+                else:
+                    log('扩展跳转监控网页失败：%s（%s）'
+                        % (name or (title or '监控网页')[:70],
+                           '该标签可能已关闭' if payload.get('reason') == 'tab-closed' else (payload.get('reason') or '未知原因')))
             elif payload.get('focused'):
                 log('扩展已定位并圈选：%s%s' % (name or title or '目标任务',
                     '（浏览器已最大化）' if payload.get('maximized') else
@@ -5630,8 +5667,100 @@ class UpdatePage(tk.Frame):
             self.app.open_url(info['zip_url'])
 
 
+def same_live_room(a, b):
+    """两个监控条目是否属于同一「直播间」：千川户 ID 相同，或直播间名 / 标识名相同（同一或不同浏览器打开的同一直播间）。"""
+    try:
+        aa = str((a or {}).get('aavid') or '').strip()
+        ab = str((b or {}).get('aavid') or '').strip()
+        if aa and aa == ab:
+            return True
+        na = live_label(a or {}).strip()
+        nb = live_label(b or {}).strip()
+        if na and nb and na == nb:
+            return True
+        ia = _ident_name(a or {}).strip()
+        ib = _ident_name(b or {}).strip()
+        if ia and ib and ia == ib:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def live_page_tick_state(mon, page):
+    """该监控网页在当前卡片勾选设置下是否「已勾选」（= 允许扩展刷新 / 采集 / 改动）。
+    mon_urls 空 = 不限制；'#none' = 全部未勾选；条目为页面 URL 键，或 '<URL键>@t<标签号>'（同网址多开时只勾这一个标签）。"""
+    try:
+        mus = [str(x) for x in ((mon or {}).get('mon_urls') or [])]
+        if not mus:
+            return True
+        ku = page_url_key((page or {}).get('url') or '')
+        if ku in mus:
+            return True
+        tid = (page or {}).get('tab_id')
+        if tid is None:
+            return False
+        live_ids = set(p.get('tab_id') for p in ((mon or {}).get('pages') or []) if isinstance(p, dict))
+        for k in mus:
+            i = k.find('@t')
+            if i < 0 or k[:i] != ku:
+                continue
+            try:
+                etid = int(k[i + 2:])
+            except (TypeError, ValueError):
+                continue
+            if etid == tid or etid not in live_ids:
+                return True      # 精确勾了这个标签；或当时勾的标签已不存在（重启 / 关闭）→ 按整条网址生效
+        return False
+    except Exception:
+        return True
+
+
+def collect_live_room_pages(key):
+    """汇总同一「直播间」在同一个 / 不同浏览器里打开的所有调控网页（标记来源浏览器、是否监控页、是否已勾选），供直播间设置列出 + 点击跳转。"""
+    out = []
+    with lock:
+        base = store['monitors'].get(key)
+        if not base:
+            return out
+        seen = set()
+        for mk, mm in list(store['monitors'].items()):
+            try:
+                if mk != key and not same_live_room(base, mm):
+                    continue
+            except Exception:
+                continue
+            bid = str(mm.get('browser_id') or '')
+            prof = str(mm.get('profile_name') or '') or ('浏览器 ' + (bid[-6:] if bid else '当前'))
+            label = mon_display(mm)
+            for p in (mm.get('pages') or []):
+                if not isinstance(p, dict):
+                    continue
+                u = str(p.get('url') or '')
+                if not u.startswith('http') or not (p.get('monitor') or p.get('cand')):
+                    continue
+                tid = p.get('tab_id')
+                dk = (mk, tid if tid is not None else ('u', page_url_key(u)))
+                if dk in seen:
+                    continue
+                seen.add(dk)
+                out.append({
+                    'url': u, 'title': str(p.get('title') or ''),
+                    'tab_id': tid, 'mon_key': mk,
+                    'monitor': bool(p.get('monitor')),
+                    'ticked': live_page_tick_state(mm, p),
+                    'browser_id': bid, 'profile': prof, 'label': label,
+                    'same_card': mk == key,
+                    'online': mon_is_online(mm),
+                })
+        out.sort(key=lambda x: (0 if x['same_card'] else 1, x['browser_id'],
+                                x['profile'], x['title'][:30], x['url']))
+    return out
+
+
 class LiveRoomSettingsWindow(tk.Toplevel):
-    """直播间设置：绑定直播间网址（点开始监控时自动绑定/打开） + 勾选要刷新、采集的监控网页。"""
+    """直播间设置：绑定直播间网址（保存后自动跳转；点开始监控时也自动绑定 / 打开）+
+    列出同一直播间在同一个 / 不同浏览器里打开的监控网页（标记区分、点击跳转）+ 勾选要刷新、采集的网页。"""
 
     def __init__(self, parent, app, data):
         super().__init__(parent)
@@ -5643,12 +5772,22 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         self.configure(bg=BG)
         self.transient(parent)
         self.resizable(False, False)
-        self._vars = []          # [(url, BooleanVar)]
-        self._cand_urls = []
+        self._rows = []          # [{'url','tab_id','mon_key','var','page'}]
+        self._tick_labels = []   # [(var, Label)]
         self._build()
         self.update_idletasks()
-        w = 780
-        h = max(460, min(self.winfo_reqheight(), 760))
+        w = 840
+        # 列表高度按屏幕剩余空间收紧（网页多时用滚动条），再按实际需要的高度定窗口大小，避免底部按钮被裁掉
+        try:
+            other = self.winfo_reqheight() - self._canvas.winfo_reqheight()
+            room = min(420, max(120, self.winfo_screenheight() - 170 - other))
+            if room < int(self._canvas.cget('height')):
+                self._canvas.configure(height=room)
+                self.update_idletasks()
+        except Exception:
+            pass
+        maxh = max(480, self.winfo_screenheight() - 90)
+        h = max(520, min(self.winfo_reqheight(), maxh))
         _center_popup(self, parent, w, h)
         self.protocol('WM_DELETE_WINDOW', self.destroy)
         self.bind('<Escape>', lambda e: self.destroy())
@@ -5659,8 +5798,9 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         d = self.data
         tk.Label(wrap, text='直播间设置 · %s' % (d.get('live') or d.get('name') or '未命名'),
                  font=(F_UI, 13, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
-        tk.Label(wrap, text='绑定直播间网址：点「开始监控」时打开的网址；每次点「开始监控」都会把当次启动的网址自动绑定到这里（也可手动修改）。',
-                 font=(F_UI, 9), fg=MUTED, bg=BG, justify='left', wraplength=700).pack(anchor='w', pady=(3, 8))
+        tk.Label(wrap, text='绑定直播间网址：保存后自动让该直播间的浏览器跳转到这个网址（已有同网址标签就切过去，没有就新开）；'
+                            '点「开始监控」时也优先打开它，并把当次启动的网址自动绑定到这里（也可手动修改 / 清空）。',
+                 font=(F_UI, 9), fg=MUTED, bg=BG, justify='left', wraplength=760).pack(anchor='w', pady=(3, 8))
         b1 = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
         b1.pack(fill='x', pady=(0, 12))
         i1 = tk.Frame(b1, bg=SURFACE)
@@ -5668,7 +5808,7 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         r1 = tk.Frame(i1, bg=SURFACE)
         r1.pack(fill='x')
         tk.Label(r1, text='直播间网址', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(side='left')
-        tk.Label(r1, text='（开始监控时自动绑定）', font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(side='left', padx=(6, 0))
+        tk.Label(r1, text='（保存后自动跳转 · 开始监控时自动绑定）', font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(side='left', padx=(6, 0))
         r2 = tk.Frame(i1, bg=SURFACE)
         r2.pack(fill='x', pady=(8, 0))
         self.bind_var = tk.StringVar(value=str(d.get('bind_url') or ''))
@@ -5676,19 +5816,35 @@ class LiveRoomSettingsWindow(tk.Toplevel):
                  insertbackground=TEXT, relief='flat', highlightbackground=LINE, highlightthickness=1,
                  bd=0).pack(side='left', fill='x', expand=True, ipady=4)
         _mini_btn(r2, '清空', self.clear_bind).pack(side='left', padx=(8, 0))
-        tk.Label(i1, text='留空 = 按原来的方式（上次监控页 / 按户ID 进入投放管理）。只接受 http(s) 网址。',
+        r3 = tk.Frame(i1, bg=SURFACE)
+        r3.pack(fill='x', pady=(6, 0))
+        self.jump_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(r3, text='保存后让该直播间的浏览器自行跳转到上面绑定的网址（切到同网址标签，没有就新开；浏览器不在线则按该账号资料启动）',
+                       variable=self.jump_var, font=(F_UI, 8), fg=MUTED, bg=SURFACE, activebackground=SURFACE,
+                       selectcolor=SURFACE, highlightthickness=0, bd=0, anchor='w', justify='left',
+                       wraplength=740).pack(anchor='w')
+        tk.Label(i1, text='留空 = 不绑定（按原来的方式：上次监控页 / 按户ID 进入投放管理）。只接受 http(s) 网址。',
                  font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(anchor='w', pady=(6, 0))
 
-        tk.Label(wrap, text='监控网页（勾选要刷新 / 采集的网页）', font=(F_UI, 11, 'bold'), fg=TEXT,
-                 bg=BG).pack(anchor='w', pady=(2, 2))
-        tk.Label(wrap, text='浏览器里打开的千川调控页会自动列在下面；插件只刷新、采集、改动已勾选的网页 —— 未勾选的网页不会再被 F5 刷新、'
-                            '不会自动切「今天 / 调控中」，也不会被圈选标记。全部勾选（或列表为空）= 不限制（默认刷新全部监控页）。',
-                 font=(F_UI, 8), fg=MUTED, bg=BG, justify='left', wraplength=700).pack(anchor='w', pady=(0, 6))
+        tk.Label(wrap, text='同一直播间的监控网页（同一个或不同浏览器打开的调控页都会列在这里）', font=(F_UI, 11, 'bold'),
+                 fg=TEXT, bg=BG).pack(anchor='w', pady=(2, 2))
+        tk.Label(wrap, text='每个网页都标明来源浏览器、标签号与是否已勾选；点「跳转」或点网页标题 = 切到那个浏览器里的那张网页并置前（不刷新、不改动）。'
+                            '插件只刷新、采集、改动已勾选的网页；取消勾选后该网页不再被 F5 刷新、不自动切「今天 / 调控中」、不圈选、不采集。'
+                            '全部勾选 = 不限制（刷新该账号全部监控页）。',
+                 font=(F_UI, 8), fg=MUTED, bg=BG, justify='left', wraplength=760).pack(anchor='w', pady=(0, 6))
         b2 = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
         b2.pack(fill='both', expand=True)
-        self.list_box = tk.Frame(b2, bg=SURFACE)
-        self.list_box.pack(fill='both', expand=True, padx=12, pady=10)
+        self._canvas = tk.Canvas(b2, bg=SURFACE, highlightthickness=0, bd=0, height=160)
+        self._vsb = ttk.Scrollbar(b2, orient='vertical', command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=self._vsb.set)
+        self._vsb.pack(side='right', fill='y')
+        self._canvas.pack(side='left', fill='both', expand=True)
+        self.list_box = tk.Frame(self._canvas, bg=SURFACE)
+        self._lwin = self._canvas.create_window((12, 10), window=self.list_box, anchor='nw')
+        self.list_box.bind('<Configure>', self._on_list_cfg)
+        self._canvas.bind('<Configure>', self._on_canvas_cfg)
         self._fill_pages()
+        self._fit_list()
 
         self.err_l = tk.Label(self, text='', font=(F_UI, 9), fg=ACCENT_D, bg=BG, anchor='w')
         self.err_l.pack(fill='x', padx=22, pady=(0, 2))
@@ -5697,74 +5853,219 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         _mini_btn(brow, '取消', self.destroy).pack(side='right')
         _mini_btn(brow, '保存设置', self.save, primary=True).pack(side='right', padx=(0, 10))
 
+    def _on_list_cfg(self, _e=None):
+        try:
+            self._canvas.configure(scrollregion=self._canvas.bbox('all'))
+        except Exception:
+            pass
+
+    def _on_canvas_cfg(self, ev):
+        try:
+            self._canvas.itemconfigure(self._lwin, width=max(100, ev.width - 20))
+        except Exception:
+            pass
+
+    def _bind_wheel(self, w):
+        try:
+            w.bind('<MouseWheel>', self._on_wheel)
+            for c in w.winfo_children():
+                self._bind_wheel(c)
+        except Exception:
+            pass
+
+    def _on_wheel(self, ev):
+        try:
+            self._canvas.yview_scroll(int(-1 * (ev.delta / 120.0)), 'units')
+        except Exception:
+            pass
+
+    def _fit_list(self):
+        """列表高度随网页数量自适应（最多 420，超出出现滚动条 + 支持鼠标滚轮），避免网页多时被窗口底部裁掉。"""
+        try:
+            self.list_box.update_idletasks()
+            need = self.list_box.winfo_reqheight() + 24
+            self._canvas.configure(height=min(max(need, 110), 420))
+            self._canvas.configure(scrollregion=self._canvas.bbox('all'))
+            self._bind_wheel(self._canvas)
+            self._bind_wheel(self.list_box)
+        except Exception:
+            pass
+
     def clear_bind(self):
         self.bind_var.set('')
+
+    def _set_status(self, text, warn=False):
+        try:
+            self.err_l.configure(text=text, fg=(ACCENT_D if warn else '#2F6F4F'))
+        except Exception:
+            pass
 
     def _fill_pages(self):
         for w in self.list_box.winfo_children():
             w.destroy()
-        self._vars = []
-        self._cand_urls = []
-        seen = set()
-        cur_keys = set(str(x) for x in (self.data.get('mon_urls') or []))
+        self._rows = []
+        self._tick_labels = []
         pages = [p for p in (self.data.get('pages') or [])
-                 if isinstance(p, dict) and (p.get('monitor') or p.get('cand'))
-                 and str(p.get('url') or '').startswith('http')]
+                 if isinstance(p, dict) and str(p.get('url') or '').startswith('http')]
         if not pages:
-            tk.Label(self.list_box, text='当前没有检测到已打开的监控调控页（在浏览器打开千川「投放管理 → 调控」页面后，这里会自动列出）。',
-                     font=(F_UI, 9), fg=DIM, bg=SURFACE, justify='left', wraplength=650).pack(anchor='w')
+            tk.Label(self.list_box, text='当前没有检测到已打开的监控调控页（在同一个或不同浏览器打开千川「投放管理 → 调控」页面后，这里会自动列出）。',
+                     font=(F_UI, 9), fg=DIM, bg=SURFACE, justify='left', wraplength=720).pack(anchor='w')
             return
+        # 按来源卡片（浏览器）分组：同一个或不同浏览器打开的同一直播间网页 = 一组一组全部列出并标记
+        groups = []
+        gmap = {}
         for p in pages:
-            u = str(p.get('url') or '')
-            ku = page_url_key(u)
-            if ku in seen:
-                continue
-            seen.add(ku)
-            self._cand_urls.append(u)
-            var = tk.BooleanVar(value=(not cur_keys) or (ku in cur_keys))
-            self._vars.append((u, var))
-            row = tk.Frame(self.list_box, bg=SURFACE)
-            row.pack(fill='x', pady=3)
-            tk.Checkbutton(row, text='', variable=var, bg=SURFACE, activebackground=SURFACE,
-                           selectcolor=SURFACE, highlightthickness=0, bd=0).pack(side='left', anchor='n')
-            txt = tk.Frame(row, bg=SURFACE)
-            txt.pack(side='left', fill='x', expand=True)
-            tk.Label(txt, text='%s' % (str(p.get('title') or '千川页面')[:40]), font=(F_UI, 10, 'bold'),
-                     fg=TEXT, bg=SURFACE, anchor='w').pack(anchor='w')
-            tk.Label(txt, text=u[:180], font=(F_UI, 8), fg=MUTED, bg=SURFACE, anchor='w',
-                     justify='left', wraplength=600).pack(anchor='w')
+            mk = str(p.get('mon_key') or self.key)
+            if mk not in gmap:
+                gmap[mk] = []
+                groups.append((mk, gmap[mk]))
+            gmap[mk].append(p)
+        for gi, (mk, rows) in enumerate(groups):
+            p0 = rows[0]
+            if gi > 0:
+                tk.Frame(self.list_box, bg=LINE, height=1).pack(fill='x', pady=(8, 4))
+            same = bool(p0.get('same_card', mk == self.key))
+            prof = str(p0.get('profile') or p0.get('browser_id') or '当前浏览器')
+            lab = str(p0.get('label') or '')
+            if same:
+                head = '【本卡片 · %s】%s共 %d 个监控网页' % (
+                    prof, ('直播间：%s · ' % lab) if lab else '', len(rows))
+            else:
+                head = '【同一直播间的其他浏览器 · %s】%s共 %d 个监控网页%s' % (
+                    prof, ('直播间：%s · ' % lab) if lab else '', len(rows),
+                    '' if p0.get('online') else '（当前不在线）')
+            tk.Label(self.list_box, text=head, font=(F_UI, 9, 'bold'),
+                     fg=('#2B4C7E' if same else '#7A4B00'), bg=('#EDF4FF' if same else '#FFF4E0'),
+                     anchor='w', padx=6, pady=3).pack(fill='x', pady=(2, 3))
+            for p in rows:
+                self._page_row(p)
+
+    def _page_row(self, p):
+        u = str(p.get('url') or '')
+        var = tk.BooleanVar(value=bool(p.get('ticked', True)))
+        row = tk.Frame(self.list_box, bg=SURFACE)
+        row.pack(fill='x', pady=3)
+        tk.Checkbutton(row, text='', variable=var, bg=SURFACE, activebackground=SURFACE,
+                       selectcolor=SURFACE, highlightthickness=0, bd=0).pack(side='left', anchor='n')
+        jb = _mini_btn(row, '跳转', lambda _p=p: self.jump_page(_p))
+        jb.pack(side='right', anchor='n', padx=(6, 4))
+        txt = tk.Frame(row, bg=SURFACE)
+        txt.pack(side='left', fill='x', expand=True)
+        mon = bool(p.get('monitor'))
+        kind = '已标记为调控监控页' if mon else '候选调控页（只读探测到）'
+        l1 = tk.Frame(txt, bg=SURFACE)
+        l1.pack(fill='x')
+        title = str(p.get('title') or '千川页面')[:30]
+        t_lab = tk.Label(l1, text=title, font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE, anchor='w', cursor='hand2')
+        t_lab.pack(side='left')
+        tk.Label(l1, text=' %s ' % kind, font=(F_UI, 8), fg=('#1F7A4D' if mon else DIM),
+                 bg=('#E8F7EF' if mon else SURFACE2), padx=3).pack(side='left', padx=(6, 0))
+        if p.get('tab_id') is not None:
+            tk.Label(l1, text='  标签 #%s' % p.get('tab_id'), font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(side='left')
+        u_lab = tk.Label(txt, text=u[:180], font=(F_UI, 8), fg=MUTED, bg=SURFACE, anchor='w',
+                         justify='left', wraplength=520, cursor='hand2')
+        u_lab.pack(anchor='w')
+        st = tk.Label(txt, text='', font=(F_UI, 8), bg=SURFACE, anchor='w')
+        st.pack(anchor='w')
+
+        def _upd(_lab=st, _var=var):
+            try:
+                if _var.get():
+                    _lab.configure(text='✔ 已勾选：扩展会刷新 / 采集 / 改动这个网页', fg='#1F7A4D')
+                else:
+                    _lab.configure(text='✘ 未勾选：扩展不会刷新 / 采集 / 改动这个网页', fg='#B45309')
+            except Exception:
+                pass
+        _upd()
+        var.trace_add('write', lambda *a, f=_upd: f())
+        self._tick_labels.append((var, st))
+        for wdg in (t_lab, u_lab):
+            wdg.bind('<Button-1>', lambda e, _p=p: self.jump_page(_p))
+        self._rows.append({'url': u, 'tab_id': p.get('tab_id'), 'mon_key': str(p.get('mon_key') or self.key),
+                           'var': var, 'page': p})
+
+    def jump_page(self, p):
+        prof = str(p.get('profile') or p.get('browser_id') or '浏览器')
+        if not p.get('online'):
+            self._set_status('⚠ 该网页所在的浏览器（%s）当前不在线，无法跳转 —— 请先打开它（上线后再点「跳转」）' % prof, warn=True)
+            return
+        cmd = self.app.activate_page(p.get('browser_id') or '', p.get('tab_id'), p.get('mon_key') or '',
+                                     p.get('url') or '', p.get('label') or '')
+        if cmd:
+            self._set_status('已发送跳转指令 #%d：%s（%s）→ 该浏览器会切到这张网页并置前（不刷新、不改动）'
+                             % (cmd['seq'], str(p.get('title') or '监控网页')[:28], prof))
+        else:
+            self._set_status('⚠ 该网页缺少标签编号，无法跳转 —— 等扩展下一轮上报后再试', warn=True)
 
     def save(self):
         b = str(self.bind_var.get() or '').strip()
         if b and not (b.lower().startswith('http://') or b.lower().startswith('https://')):
-            self.err_l.configure(text='⚠ 直播间网址需以 http:// 或 https:// 开头（留空 = 不绑定）')
+            self._set_status('⚠ 直播间网址需以 http:// 或 https:// 开头（留空 = 不绑定）', warn=True)
             return
-        cand = self._cand_urls
-        if cand:
-            if all(v.get() for _u, v in self._vars):
-                mon_urls = []       # 全部勾选 = 不限制（刷新全部监控页）
-            elif not any(v.get() for _u, v in self._vars):
-                mon_urls = ['#none']   # 全部取消勾选 = 一个监控网页都不刷新 / 不采集 / 不改动
+        groups = {}
+        for r in self._rows:
+            groups.setdefault(r['mon_key'], []).append(r)
+        updates = {}
+        for mk, rows in groups.items():
+            ticks = [r for r in rows if r['var'].get()]
+            if len(ticks) == len(rows):
+                updates[mk] = []            # 全部勾选 = 不限制（刷新该账号全部监控页）
+            elif not ticks:
+                updates[mk] = ['#none']     # 全部取消 = 一个都不刷新 / 采集 / 改动
             else:
-                mon_urls = [page_url_key(u) for u, v in self._vars if v.get()]
-        else:
-            mon_urls = None         # 无候选页面：保持原值
+                by_key = {}
+                for r in rows:
+                    by_key.setdefault(page_url_key(r['url']), []).append(r)
+                keys = []
+                for ku, rs in by_key.items():
+                    ton = [r for r in rs if r['var'].get()]
+                    toff = [r for r in rs if not r['var'].get()]
+                    if not ton:
+                        continue
+                    if not toff:
+                        keys.append(ku)     # 该网址的所有标签都勾选 → 整条网址生效
+                    else:
+                        for r in ton:       # 同网址多开、只勾了其中几张 → 精确到标签号
+                            if r.get('tab_id') is not None:
+                                keys.append('%s@t%s' % (ku, r['tab_id']))
+                            else:
+                                keys.append(ku)
+                updates[mk] = keys
         with lock:
             mon = store['monitors'].get(self.key)
             if not mon:
                 self.destroy()
                 return
             mon['bind_url'] = b
-            if mon_urls is not None:
-                mon['mon_urls'] = mon_urls
-            _ml = len(mon.get('mon_urls') or [])
+            for mk, mus in updates.items():
+                mm = store['monitors'].get(mk)
+                if mm is not None:
+                    mm['mon_urls'] = mus
+            saved_urls = {mk: list((store['monitors'].get(mk) or {}).get('mon_urls') or []) for mk in updates}
         try:
             save_snapshot()
         except Exception:
             pass
-        log('直播间设置已保存：%s · 绑定网址=%s · 勾选监控网页=%s'
-            % (self.data.get('live') or self.data.get('name') or self.key,
-               b[:70] or '（未绑定）', ('全部不刷新不采集（已取消全部勾选）' if (mon.get('mon_urls') or []) == ['#none'] else '%d 个（其他未勾选网页不刷新不采集）' % _ml) if _ml else '不限（刷新全部监控页）'))
+        total = len(self._rows)
+        ntick = sum(1 for r in self._rows if r['var'].get())
+        live = self.data.get('live') or self.data.get('name') or self.key
+        parts = []
+        for mk, mus in saved_urls.items():
+            tag = mk if mk == self.key else ('其他浏览器 ' + mk)
+            if mus == ['#none']:
+                parts.append('%s：全部不刷新不采集' % tag)
+            elif not mus:
+                parts.append('%s：不限（刷新全部监控页）' % tag)
+            else:
+                parts.append('%s：%d 条勾选' % (tag, len(mus)))
+        log('直播间设置已保存：%s · 绑定网址=%s · 监控网页 %d 个（勾选 %d 个）：%s'
+            % (live, b[:70] or '（未绑定）', total, ntick, '；'.join(parts) or '无'))
+        cmd = None
+        if b and self.jump_var.get():
+            try:
+                cmd = self.app.open_bound_url(self.key, b)
+            except Exception:
+                cmd = None
         try:
             request_report()
         except Exception:
@@ -5773,8 +6074,31 @@ class LiveRoomSettingsWindow(tk.Toplevel):
             self.app.refresh()
         except Exception:
             pass
+        # 明确确认：保存了什么网址 / 是否已发出跳转 / 网页勾选结果
+        lines = ['「%s」的直播间设置已保存。' % live]
+        if b:
+            lines.append('• 直播间网址已绑定：%s' % b[:140])
+            if cmd:
+                lines.append('  已发送跳转指令 #%d：该直播间的浏览器会自动打开 / 切到这个网址并置前（同网址标签已存在就直接切过去，没有就新开）。' % cmd['seq'])
+            else:
+                lines.append('  未发送跳转（已取消勾选「保存后跳转」）。')
+        else:
+            lines.append('• 直播间网址：未绑定（留空）。')
+        if total:
+            if ntick == total:
+                lines.append('• 监控网页 %d 个：全部勾选 = 不限制，扩展会刷新 / 采集 / 改动全部监控页。' % total)
+            elif ntick == 0:
+                lines.append('• 监控网页 %d 个：全部未勾选 —— 扩展不会刷新、切日期筛选、圈选或采集这些网页。' % total)
+            else:
+                lines.append('• 监控网页 %d 个：已勾选 %d 个（扩展刷新 / 采集 / 改动），未勾选 %d 个（扩展不做任何改动）。'
+                             % (total, ntick, total - ntick))
+        else:
+            lines.append('• 当前没有检测到该直播间的监控网页（打开千川调控页后会自动列出）。')
+        try:
+            messagebox.showinfo('已保存直播间设置', '\n'.join(lines), parent=self)
+        except Exception:
+            pass
         self.destroy()
-
 
 class App(tk.Tk):
     def __init__(self):
@@ -6516,8 +6840,9 @@ class App(tk.Tk):
             pass
 
     def open_live_settings(self, key):
-        """卡片「设置」：直播间设置（绑定直播间网址 + 勾选要刷新 / 采集的监控网页）。"""
+        """卡片「设置」：直播间设置（绑定直播间网址保存后跳转 + 同一直播间各浏览器的监控网页列出 / 点击跳转 / 勾选）。"""
         try:
+            pages = collect_live_room_pages(key)
             with lock:
                 mon = store['monitors'].get(key)
                 if not mon:
@@ -6526,10 +6851,52 @@ class App(tk.Tk):
                         'live': live_label(mon), 'name': mon.get('name') or '',
                         'bind_url': mon.get('bind_url') or '',
                         'mon_urls': list(mon.get('mon_urls') or []),
-                        'pages': [dict(p) for p in (mon.get('pages') or []) if isinstance(p, dict)]}
+                        'pages': pages}
             LiveRoomSettingsWindow(self, self, data)
         except Exception:
             write_crash_log('open_live_settings:\n' + traceback.format_exc())
+
+    def open_bound_url(self, key, url):
+        """直播间设置保存后：让该直播间所在浏览器的扩展打开 / 激活绑定的网址（同网址标签优先；浏览器不在线则按该账号资料启动）。"""
+        url = str(url or '').strip()
+        if not (url.lower().startswith('http://') or url.lower().startswith('https://')):
+            return None
+        if 'qianchuan.jinritemai.com' in url:
+            url = _today_monitor_url(url)
+        now = time.time()
+        with lock:
+            mon = store['monitors'].get(key)
+            if not mon:
+                return None
+            online = mon_is_online(mon, now)
+            ua = mon.get('ua') or ''
+            bid = str(mon.get('browser_id') or '')
+            pdir = str(mon.get('profile_dir') or '')
+            label = mon_display(mon)
+            hints = self._open_hints(mon)
+            mon_snap = {'key': key, 'browser_id': mon.get('browser_id') or '',
+                        'aavid': mon.get('aavid') or '', 'name': mon.get('name') or '',
+                        'pages': [dict(p) for p in (mon.get('pages') or [])]}
+        cmd = enqueue_open(mon_snap, url, exact=True)
+        log('绑定直播间网址 → 跳转：%s · 指令 #%d · %s' % (label, cmd['seq'], url[:90]))
+        if online:
+            log('已通知该直播间浏览器的扩展跳转到绑定网址（同网址标签直接激活，没有就新开）')
+        else:
+            log('该直播间浏览器当前不在线：按该账号自己的浏览器个人资料打开绑定网址…')
+            threading.Thread(target=self._launch_browser_bg,
+                             args=(key, url, ua, label, bid, hints, pdir), daemon=True).start()
+        return cmd
+
+    def activate_page(self, browser_id, tab_id, monitor_key='', url='', name=''):
+        """直播间设置里点某张被标记的网页：通知该网页所在浏览器切到那个标签并置前（不刷新、不改动页面）。"""
+        try:
+            tid = int(tab_id)
+        except (TypeError, ValueError):
+            return None
+        cmd = enqueue_activate(tid, browser_id, monitor_key, url, name)
+        log('跳转到已标记的监控网页：%s · 浏览器 %s · 标签 #%s · 指令 #%d'
+            % (name or (url[:60] if url else '监控网页'), (browser_id or '')[-6:] or '-', tid, cmd['seq']))
+        return cmd
 
     def _startup_update_check(self):
         """启动后自动检测一次 GitHub 是否有新版本（后台线程，不阻塞界面；可在设置里关掉）。"""
@@ -6794,10 +7161,12 @@ class App(tk.Tk):
             '  也能查看并「恢复 / 彻底删除」已删除的账号，以及「⚠ 彻底删除全部存档」。\n'
             '· 顶部「🔍 一键识别」：扫描本机装了本扩展的 Chrome / Edge 个人资料，并请它们立刻扫描当前打开的\n'
             '  千川网页来区分直播间（一个个人资料 / 一个标签分组 = 一个直播间；没打开的个人资料先打开再扫）。\n\n'
-            '· 直播间设置（监控卡片右上角「设置」）：① 绑定直播间网址 —— 点「▶ 开始监控」时优先打开它，且每次点「开始监控」\n'
-            '  会把当次启动的网址自动绑定到这里（可手填 / 清空）；② 勾选监控网页 —— 浏览器里打开的千川调控页会列为候选，\n'
-            '  勾选后扩展只刷新、采集、改动已勾选的网页（未勾选的不再 F5、不自动切「今天 / 调控中」、不圈选）；\n'
-            '  全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
+            '· 直播间设置（监控卡片右上角「设置」）：① 绑定直播间网址 —— 保存后自动让该直播间的浏览器跳转到这个网址\n'
+            '  （同网址标签直接切过去并置前，没有就新开；浏览器不在线按该账号资料启动），点「▶ 开始监控」时也优先打开它，把当次启动的网址自动绑定到这里\n'
+            '  （可手填 / 清空）；保存后会弹出确认框说明绑定的网址、跳转指令与网页勾选结果；② 同一直播间的监控网页 —— 同一个或不同浏览器里打开的\n'
+            '  相同直播间调控页都会列出来，按来源浏览器分组，标记「已标记调控监控页 / 候选」「标签 #号」「已勾选 / 未勾选」；点「跳转」或点网页标题\n'
+            '  = 切到那个浏览器里那张网页并置前（不刷新、不改动）；③ 勾选监控网页 —— 扩展只刷新、采集、改动已勾选的网页（取消勾选后该网页不再 F5、\n'
+            '  不自动切「今天 / 调控中」、不圈选、不采集）；同网址多开时可只勾其中几张；全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
             '【⚙ 设置（所有规则设置归类在这里：主界面「预警规则」卡片 → 右侧「⚙ 设置」按钮）】\n'
             '· 设置窗口左侧分 7 类：① 预算预警规则  ② 调控支付ROI规则  ③ 流速推荐重建  ④ 预警效果  ⑤ 音效设置  ⑥ 通用设置  ⑦ 版本与更新；\n'
             '  主界面「预警规则」卡片始终显示当前生效的全部规则摘要，改完立即生效。\n'
