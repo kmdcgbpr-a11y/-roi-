@@ -22,7 +22,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 
 try:
     import ctypes
@@ -52,6 +52,32 @@ TIER_HIGH_RED_LEFT = 500.0
 DEFAULT_DEDUP_MIN = 5
 DEFAULT_ROI_ORANGE = 1.5   # 调控支付ROI ≤ 该值 → 橙色预警（仅软件内），独立于预算档位规则
 DEFAULT_ROI_RED = 1.0      # 调控支付ROI ≤ 该值 → 红色预警（全屏），独立于预算档位规则
+# ── 流速监测 · 推荐重建（多规则自定义 + 当天全天数据）──
+DEFAULT_FLOW_RULES = [
+    {'id': 'flow-default', 'enabled': True, 'win_min': 15.0, 'min_cost': 0.0, 'min_v': 0.5,
+     'kind': 'pct', 'value': 40.0, 'rounds': 3},
+]
+FLOW_TAG_COLOR = '#5B3DB5'   # 「推荐重建」行文字色（紫）
+FLOW_TAG_BG = '#F3EFFF'      # 「推荐重建」行底色
+FLOW_DAY_KEEP = 720          # 每个任务每天最多保留的样本点数（当天全天数据，每任务整天的（时间, 消耗）记录）
+FLOW_SAMPLE_MERGE = 45       # 距上一个样本不足 45 秒的上报不新增点（消耗变了就更新最后一点）
+FLOW_WIN_TOL = 0.4           # 找「环比窗口边界」样本的容差：max(120 秒, 窗口×0.4)，上限 600 秒
+FLOW_DISPLAY_WIN = 300       # 预警列表「流速」列：最近 5 分钟平均流速（元/分钟）
+
+# ── 音效设置（按键点击音效 + 红/橙预警提示音，可自定义 WAV）──────────────
+DEFAULT_SOUND_CFG = {
+    'click': True,          # 软件内按键点击音效
+    'red_on': True,         # 红色预警提示音
+    'red_file': '',         # '' = 系统默认提示音；否则为自定义 .wav 文件路径
+    'orange_on': False,     # 橙色预警提示音
+    'orange_file': '',
+}
+DEFAULT_ALERT_FX = {
+    'red_ring': True,       # 红色预警：全屏红色光晕提醒（屏幕四周）
+    'red_popup': True,      # 红色预警：软件弹窗提醒（顶部提醒条 + 命中清单）
+    'red_focus': True,      # 红色预警：自动切到命中任务的浏览器（置前 + 定位调控页）
+    'orange_popup': False,  # 橙色预警：软件弹窗提醒（默认只在软件内列表高亮）
+}
 STALE_SECONDS = 360  # 旧版扩展兜底：超过 6 分钟没收到上报视为掉线
 # 新版扩展（1.9.8+）每轮开始 F5 刷新前会先发一个「本轮开始」心跳：
 # 到点后 ROUND_START_SLACK 秒还没收到本轮开始心跳 → 视为浏览器已关闭 / 扩展未运行；
@@ -108,6 +134,11 @@ store = {
     #  · kind='value'：调控支付ROI ≤ 阈值 → 预警（red ≤ orange）
     #  · kind='drop' ：调控支付ROI 比上一轮下降 ≥ 阈值% → 预警（0 < orange < red）
     'roi_rules': [],
+    # 流速监测 · 推荐重建：多规则列表 [{id, enabled, win_min, min_cost, min_v, kind, value, rounds}]
+    'flow_rules': [dict(x) for x in DEFAULT_FLOW_RULES],
+    'rebuilds': [],          # 本轮「流速异常 → 推荐重建」的任务列表（每次 rebuild_aggregates 重算）
+    'sound_cfg': dict(DEFAULT_SOUND_CFG),   # 音效设置：按键点击音效 / 红橙预警提示音（可自定义 WAV）
+    'alert_fx': dict(DEFAULT_ALERT_FX),     # 预警效果设置：全屏红色提醒 / 软件弹窗提醒 / 自动切浏览器 / 橙色弹窗
     'dedup_min': DEFAULT_DEDUP_MIN,
     'paused': False,
     'auto_check_update': True,   # 每次启动自动检测 GitHub 是否有新版本
@@ -130,7 +161,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.10.4'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.11.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -146,7 +177,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.10.5'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.10.5）
+APP_VERSION = '1.11.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -375,6 +406,85 @@ def write_crash_log(text):
         pass
 
 
+def sanitize_sound_cfg(raw):
+    d = dict(DEFAULT_SOUND_CFG)
+    if not isinstance(raw, dict):
+        return d
+    for k in ('click', 'red_on', 'orange_on'):
+        if k in raw:
+            d[k] = bool(raw.get(k))
+    for k in ('red_file', 'orange_file'):
+        v = str(raw.get(k) or '').strip()[:500]
+        d[k] = v if (v and os.path.isfile(v)) else ''
+    return d
+
+
+def sanitize_alert_fx(raw):
+    d = dict(DEFAULT_ALERT_FX)
+    if isinstance(raw, dict):
+        for k in d:
+            if k in raw:
+                d[k] = bool(raw.get(k))
+    return d
+
+
+def _win_sound_play(path, kind='red'):
+    """播放提示音：path 存在→WAV（异步）；否则系统默认提示音。"""
+    if winsound is None:
+        return False
+    try:
+        if path and os.path.isfile(path):
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return True
+        winsound.MessageBeep(winsound.MB_ICONHAND if kind == 'red' else winsound.MB_ICONEXCLAMATION)
+        return True
+    except Exception:
+        return False
+
+
+def _safe_beep(freq, ms):
+    try:
+        winsound.Beep(int(freq), int(ms))
+    except Exception:
+        pass
+
+
+def play_click_sound():
+    """软件内按键点击音效（轻短滴声，后台线程不阻塞界面；可在「设置 → 音效设置」关闭）。"""
+    try:
+        with lock:
+            cfg = store.get('sound_cfg') or DEFAULT_SOUND_CFG
+            on = bool(cfg.get('click', True))
+        if not on or winsound is None:
+            return
+        threading.Thread(target=_safe_beep, args=(1040, 26), daemon=True).start()
+    except Exception:
+        pass
+
+
+def play_alert_sound(level):
+    """预警提示音：level='red' / 'orange'；按音效设置播放（可自定义 WAV，后台线程）。"""
+    try:
+        with lock:
+            cfg = sanitize_sound_cfg(store.get('sound_cfg'))
+        if level == 'orange':
+            if not cfg.get('orange_on'):
+                return
+            path = cfg.get('orange_file') or ''
+        else:
+            if not cfg.get('red_on'):
+                return
+            path = cfg.get('red_file') or ''
+        threading.Thread(target=_win_sound_play, args=(path, level), daemon=True).start()
+    except Exception:
+        pass
+
+
+def alert_fx_now():
+    with lock:
+        return sanitize_alert_fx(store.get('alert_fx'))
+
+
 def new_monitor(key, ts=0):
     """单个浏览器 / 直播间 的独立监控状态。"""
     return {
@@ -417,6 +527,10 @@ def new_monitor(key, ts=0):
         'plan_types': None,  # 该账号的 控成本计划 / 放量计划 条数（扩展未提供时为 None）
         'ext_ver': '',       # 该浏览器里正在运行的扩展版本（扩展 1.9.8+ 上报，旧版为空）
         'ext_ver_ts': 0,     # 最近一次收到该版本号上报的时间
+        'flow_day': {'date': '', 'samples': {}},   # 当天全天流速样本：{date:'YYYY-MM-DD', samples:{任务: [[ts,cost],...]}}
+        'last_flow_key': '', # 上一轮推荐重建的任务名单签名（变了才写日志，避免每轮重复刷）
+        'bind_url': '',      # 「直播间设置」绑定的直播间网址（开始监控优先打开它；点「开始监控」时自动绑定本次启动网址）
+        'mon_urls': [],      # 「直播间设置」勾选的监控网页（页面 URL 键列表；空 = 不限制，刷新全部监控页）
     }
 
 
@@ -468,7 +582,7 @@ def pick_single_live(lives):
 
 def rebuild_aggregates():
     """把各直播间监控合并成总表/总预警（调用方需已持 lock）。"""
-    rows, hits, orange, plans = [], [], [], []
+    rows, hits, orange, plans, rebuilds = [], [], [], [], []
     plans_seen = set()
     tab_count = 0
     last_ts = 0
@@ -484,6 +598,9 @@ def rebuild_aggregates():
         # 暂停监控的直播间：任务行也不计入总表（恢复监控后重新采集再显示）
         if not m.get('mon_paused'):
             rows.extend(m.get('rows') or [])
+            for r in (m.get('rows') or []):
+                if r.get('rebuild'):
+                    rebuilds.append(r)
         # 单个直播间暂停预警 / 暂停监控时：该间的红色、橙色命中不计入总预警（其他直播间不受影响）
         if not (m.get('alert_paused') or m.get('mon_paused')):
             hits.extend(m.get('hits') or [])
@@ -499,10 +616,12 @@ def rebuild_aggregates():
                 plans.append(pl)
     hits.sort(key=lambda x: -(x.get('pct') or 0.0))
     orange.sort(key=lambda x: -(x.get('pct') or 0.0))
+    rebuilds.sort(key=lambda x: -(x.get('flow_drop') or 0.0))
     store['rows'] = rows
     store['hits'] = hits
     store['orange'] = orange
     store['plans'] = plans
+    store['rebuilds'] = rebuilds
     store['tab_count'] = tab_count
     store['last_ts'] = last_ts
 
@@ -514,6 +633,9 @@ def load_snapshot():
         store['rules'] = []
         store['warn_orange'] = DEFAULT_ORANGE_PCT
         store['warn_red'] = DEFAULT_RED_PCT
+        store['flow_rules'] = [dict(x) for x in DEFAULT_FLOW_RULES]
+        store['sound_cfg'] = dict(DEFAULT_SOUND_CFG)
+        store['alert_fx'] = dict(DEFAULT_ALERT_FX)
     try:
         with open(SNAP_PATH, 'r', encoding='utf-8') as f:
             data = json.load(f)
@@ -558,6 +680,27 @@ def load_snapshot():
                                                  if isinstance(v, (int, float))}
                         except (TypeError, ValueError):
                             m['roi_prev_map'] = {}
+                    _fd = item.get('flow_day')
+                    if isinstance(_fd, dict):
+                        try:
+                            _sm = {}
+                            for _fk, _fpts in (_fd.get('samples') or {}).items():
+                                if not isinstance(_fpts, list):
+                                    continue
+                                _arr = []
+                                for _p in _fpts[-FLOW_DAY_KEEP:]:
+                                    if isinstance(_p, (list, tuple)) and len(_p) >= 2:
+                                        _arr.append([float(_p[0]), float(_p[1])])
+                                if _arr:
+                                    _sm[str(_fk)] = _arr
+                            m['flow_day'] = {'date': str(_fd.get('date') or ''), 'samples': _sm}
+                        except (TypeError, ValueError):
+                            m['flow_day'] = {'date': '', 'samples': {}}
+                    if item.get('bind_url'):
+                        m['bind_url'] = str(item.get('bind_url'))[:800]
+                    _mu = item.get('mon_urls')
+                    if isinstance(_mu, list):
+                        m['mon_urls'] = [str(x)[:500] for x in _mu[:30] if x]
                     store['monitors'][key] = m
             elif isinstance(data.get('account'), dict) and data.get('account'):
                 # 兼容旧版单直播间快照
@@ -602,6 +745,25 @@ def load_snapshot():
                              'kind': 'value', 'orange': _o, 'red': _r}])
                 except (TypeError, ValueError):
                     pass
+            # 流速推荐重建规则（多规则自定义；旧版单一 flow_cfg 自动迁移成一条「环比下降比例」规则）
+            if 'flow_rules' in cfg:
+                store['flow_rules'] = sanitize_flow_rules(cfg.get('flow_rules'))
+            elif isinstance(cfg.get('flow_cfg'), dict):
+                _old = cfg.get('flow_cfg') or {}
+                try:
+                    _wm = max(1.0, float(_old.get('rounds') or 3) * 5.0)
+                    _mv = float(_old.get('min_base') or 0)
+                    _dp = float(_old.get('drop_pct') or 40.0)
+                    store['flow_rules'] = sanitize_flow_rules([{
+                        'id': 'flow-default', 'enabled': bool(_old.get('enabled', True)),
+                        'win_min': _wm, 'min_cost': 0.0, 'min_v': _mv,
+                        'kind': 'pct', 'value': _dp, 'rounds': 3}])
+                except (TypeError, ValueError):
+                    store['flow_rules'] = [dict(x) for x in DEFAULT_FLOW_RULES]
+            else:
+                store['flow_rules'] = [dict(x) for x in DEFAULT_FLOW_RULES]
+            store['sound_cfg'] = sanitize_sound_cfg(cfg.get('sound_cfg'))
+            store['alert_fx'] = sanitize_alert_fx(cfg.get('alert_fx'))
             if 'rules' in cfg:
                 rs = sanitize_rules(cfg.get('rules'))
                 try:
@@ -658,11 +820,19 @@ def save_snapshot():
                     'plan_types': (dict(m.get('plan_types')) if isinstance(m.get('plan_types'), dict) else None),
                     'ext_ver': m.get('ext_ver') or '',
                     'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                    'bind_url': m.get('bind_url') or '',
+                    'mon_urls': list(m.get('mon_urls') or []),
                     'added_ts': m.get('added_ts') or m.get('last_ts') or 0,
                     'ts': m.get('last_ts') or 0,
                     'roi_prev_map': ({str(k): v for k, v in (m.get('roi_prev_map') or {}).items()
                                       if isinstance(v, (int, float))}
                                      if isinstance(m.get('roi_prev_map'), dict) else {}),
+                    'flow_day': ({'date': str((m.get('flow_day') or {}).get('date') or ''),
+                                   'samples': {str(k): [[round(float(p[0]), 3), round(float(p[1]), 4)]
+                                                        for p in (v or [])[-FLOW_DAY_KEEP:]
+                                                        if isinstance(p, (list, tuple)) and len(p) >= 2]
+                                               for k, v in ((m.get('flow_day') or {}).get('samples') or {}).items()}}
+                                  if isinstance(m.get('flow_day'), dict) else {'date': '', 'samples': {}}),
                 })
             deleted = [dict(d) for d in (store.get('deleted') or [])][-100:]
             data = {'monitors': items, 'deleted': deleted, 'ts': time.time(),
@@ -672,7 +842,10 @@ def save_snapshot():
                                'auto_check_update': bool(store.get('auto_check_update', True)),
                                'rules_version': 2,
                                'rules': [dict(r) for r in (store.get('rules') or [])],
-                               'roi_rules': [dict(r) for r in (store.get('roi_rules') or [])]}}
+                               'roi_rules': [dict(r) for r in (store.get('roi_rules') or [])],
+                               'flow_rules': sanitize_flow_rules(store.get('flow_rules')),
+                               'sound_cfg': sanitize_sound_cfg(store.get('sound_cfg')),
+                               'alert_fx': sanitize_alert_fx(store.get('alert_fx'))}}
         tmp = SNAP_PATH + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False)
@@ -931,8 +1104,24 @@ def _today_monitor_url(u):
     return u
 
 
+def page_url_key(u):
+    """页面 URL 比对键：域名+路径+|aavid|adId（忽略日期等其它参数；扩展端 pageUrlKey 同算法）。"""
+    try:
+        p = urlparse(str(u or '').strip())
+        q = parse_qs(p.query or '')
+        aavid = (q.get('aavid') or [''])[0]
+        adid = (q.get('adId') or [''])[0]
+        path = (p.path or '/').rstrip('/') or '/'
+        return '%s%s|%s|%s' % ((p.netloc or '').lower(), path, aavid, adid)
+    except Exception:
+        return str(u or '')[:300]
+
+
 def monitor_entry_url(m):
-    """账号「开始监控」要打开的地址：优先上次监控页（日期改今天），否则按户ID进入投放管理。"""
+    """账号「开始监控」要打开的地址：优先「直播间设置」绑定的直播间网址，其次上次监控页（日期改今天），否则按户ID进入投放管理。"""
+    b = str(m.get('bind_url') or '').strip()
+    if b.lower().startswith('http://') or b.lower().startswith('https://'):
+        return _today_monitor_url(b) if 'qianchuan.jinritemai.com' in b else b
     u = str(m.get('monitor_url') or '').strip()
     if u.startswith('http') and 'qianchuan.jinritemai.com' in u:
         return _today_monitor_url(u)
@@ -1832,6 +2021,299 @@ def roi_rule_desc(rr):
     return '%sROI≤%g橙 / ≤%g红' % (pre, rr.get('orange'), rr.get('red'))
 
 
+# ── 流速监测 · 推荐重建（多规则自定义 + 当天全天数据）──────────────────────
+
+def new_flow_rule_id(existing=None):
+    used = set(str(x) for x in (existing or []))
+    n = int(time.time() * 1000)
+    rid = 'flow-%d' % n
+    while rid in used:
+        n += 1
+        rid = 'flow-%d' % n
+    return rid
+
+
+def normalize_flow_rule(d):
+    """校验一条流速推荐重建规则。字段：
+      win_min  环比对比时间（分钟）：最近 win_min 分钟的流速 vs 之前 win_min 分钟的流速；low 规则里为每轮时长
+      min_cost 已消耗金额前置条件（元）：该任务当前调控消耗 ≥ 该值才判（0 = 不限制）
+      min_v    最低基准流速（元/分钟）：前一段流速低于它不判（过滤小额噪音；0 = 不限制；仅 pct/amt）
+      kind     'pct' 环比下降比例（value 为 %，1~100）
+               'amt' 环比下降金额（value 为 元/分钟，如 0.5）
+               'low' 多轮数据检测调控消耗金额过低（连续 rounds 轮、每轮 win_min 分钟，每轮新增消耗都 < value 元）
+      rounds   low 规则的连续轮数（2~30）"""
+    if not isinstance(d, dict):
+        return None
+    kind = d.get('kind')
+    if kind not in ('pct', 'amt', 'low'):
+        return None
+    try:
+        win = float(d.get('win_min'))
+        mc = float(d.get('min_cost') or 0.0)
+        mv = float(d.get('min_v') or 0.0)
+        val = float(d.get('value'))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(x) for x in (win, mc, mv, val)):
+        return None
+    if not (1.0 <= win <= 720.0):
+        return None
+    if mc < 0 or mc > 1000000 or mv < 0 or mv > 100000 or val <= 0 or val > 1000000:
+        return None
+    if kind == 'pct' and not (1.0 <= val <= 100.0):
+        return None
+    try:
+        rnd = int(float(d.get('rounds') or 3))
+    except (TypeError, ValueError):
+        rnd = 3
+    if kind == 'low':
+        if not (2 <= rnd <= 30):
+            return None
+    else:
+        rnd = 3
+    rid = str(d.get('id') or '').strip()[:40]
+    return {'id': rid, 'enabled': bool(d.get('enabled', True)), 'win_min': win,
+            'min_cost': mc, 'min_v': mv, 'kind': kind, 'value': val, 'rounds': rnd}
+
+
+def sanitize_flow_rules(raw):
+    out = []
+    if not isinstance(raw, list):
+        return out
+    used = []
+    for item in raw[:40]:
+        rl = normalize_flow_rule(item)
+        if rl is None:
+            continue
+        if not rl['id'] or rl['id'] in used:
+            rl['id'] = new_flow_rule_id(used)
+        used.append(rl['id'])
+        out.append(rl)
+    return out
+
+
+def flow_rule_desc(rr):
+    """一条流速规则的完整说明（设置列表 / 说明用）。"""
+    try:
+        kind = rr.get('kind') or 'pct'
+        win = float(rr.get('win_min') or 0)
+        mc = float(rr.get('min_cost') or 0)
+        mv = float(rr.get('min_v') or 0)
+        val = float(rr.get('value') or 0)
+        rnd = int(rr.get('rounds') or 3)
+    except (TypeError, ValueError):
+        return '流速规则'
+    pre = ''
+    if mc > 0:
+        pre += '已消耗≥%g元 · ' % mc
+    if kind == 'low':
+        return pre + '每%g分钟为1轮，连续%d轮每轮消耗<%g元' % (win, rnd, val)
+    if kind == 'amt':
+        if mv > 0:
+            pre += '基准≥%g元/分 · ' % mv
+        return pre + '环比%g分钟 流速下降≥%g元/分' % (win, val)
+    if mv > 0:
+        pre += '基准≥%g元/分 · ' % mv
+    return pre + '环比%g分钟 流速下降≥%g%%' % (win, val)
+
+
+def _flow_today(now):
+    return datetime.fromtimestamp(now).strftime('%Y-%m-%d')
+
+
+def flow_day_roll(fd, now):
+    """换天清零：当天全天数据只保留今天的样本。返回 {'date','samples'}。"""
+    day = _flow_today(now)
+    if not isinstance(fd, dict) or fd.get('date') != day:
+        return {'date': day, 'samples': {}}
+    sm = fd.get('samples') if isinstance(fd.get('samples'), dict) else {}
+    return {'date': day, 'samples': sm}
+
+
+def flow_samples_add(samples, rows, now):
+    """把本轮 rows 的（now, 调控消耗）并入当天样本 dict（返回新 dict；保留当天其它任务的样本）。"""
+    out = {}
+    for k, pts in (samples or {}).items():
+        if not isinstance(pts, list):
+            continue
+        arr = []
+        for p in pts:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                try:
+                    arr.append([float(p[0]), float(p[1])])
+                except (TypeError, ValueError):
+                    pass
+        if arr:
+            out[str(k)] = arr[-FLOW_DAY_KEEP:]
+    for r in (rows or []):
+        k = str(r.get('id') or r.get('name') or '')
+        if not k:
+            continue
+        try:
+            c = float(r.get('cost'))
+        except (TypeError, ValueError):
+            continue
+        pts = out.get(k) or []
+        if pts and now < pts[-1][0] - 1e-6:
+            pts = []                               # 时间倒退：该任务样本重来
+        if pts and (now - pts[-1][0]) < FLOW_SAMPLE_MERGE:
+            if abs(c - pts[-1][1]) >= 0.005:
+                pts[-1] = [now, c]                 # 很近的补报且消耗变了：更新最后一点
+        else:
+            pts.append([now, c])
+        out[k] = pts[-FLOW_DAY_KEEP:]
+    return out
+
+
+def _flow_cost_at(pts, t, tol):
+    """样本里找离 t 最近（时间差 ≤ tol）的点，返回 (ts, cost) 或 None。"""
+    best = None
+    for p in pts or []:
+        try:
+            ts, c = float(p[0]), float(p[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        d = abs(ts - t)
+        if d <= tol and (best is None or d < best[0]):
+            best = (d, ts, c)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _flow_tol(win_sec):
+    return min(600.0, max(120.0, win_sec * FLOW_WIN_TOL))
+
+
+def _flow_recent_velocity(pts):
+    """预警列表「流速」列：最近 5 分钟平均流速（元/分钟）；样本不足返回 None。"""
+    if not pts or len(pts) < 2:
+        return None
+    try:
+        t1 = float(pts[-1][0]); c1 = float(pts[-1][1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    ref = _flow_cost_at(pts[:-1], t1 - FLOW_DISPLAY_WIN, _flow_tol(FLOW_DISPLAY_WIN))
+    if ref is None:
+        try:
+            ref = (float(pts[-2][0]), float(pts[-2][1]))
+        except (TypeError, ValueError, IndexError):
+            ref = None
+    if ref is None:
+        return None
+    dt_min = (t1 - ref[0]) / 60.0
+    if dt_min < 0.4:
+        return None
+    return round((c1 - ref[1]) / dt_min, 2)
+
+
+def eval_flow_row(r, pts, now, rules):
+    """按流速规则评测一条任务行（就地写回字段）：
+      flow      列表显示流速（最近 5 分钟平均，元/分钟）
+      rebuild   是否推荐重建
+      flow_hits 命中的规则短说明（如 ['环比15分↓68%'] 或 ['连续3轮消耗<10元']）
+      flow_drop 排序用最大降幅（%，金额规则折算成 %；消耗过低规则记 0）"""
+    try:
+        cost = float(r.get('cost') or 0.0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    r['flow'] = _flow_recent_velocity(pts)
+    r['rebuild'] = False
+    r['flow_hits'] = []
+    r['flow_drop'] = 0.0
+    if not pts or not rules:
+        return
+    try:
+        t_end = float(pts[-1][0]); c_end = float(pts[-1][1])
+    except (TypeError, ValueError, IndexError):
+        return
+    hits = []
+    max_drop = 0.0
+    for rr in rules:
+        if not isinstance(rr, dict) or not rr.get('enabled', True):
+            continue
+        try:
+            kind = rr.get('kind') or 'pct'
+            win = float(rr.get('win_min') or 0)
+            mc = float(rr.get('min_cost') or 0)
+            mv = float(rr.get('min_v') or 0)
+            val = float(rr.get('value') or 0)
+            rnd = int(rr.get('rounds') or 3)
+        except (TypeError, ValueError):
+            continue
+        if win <= 0 or val <= 0:
+            continue
+        if mc > 0 and cost < mc:
+            continue
+        W = win * 60.0
+        tol = _flow_tol(W)
+        if kind == 'low':
+            # 连续 rnd 个「win 分钟」窗口，每个窗口新增消耗都 < val 元 → 调控消耗金额过低
+            ok = True
+            prev_c = c_end
+            for i in range(1, rnd + 1):
+                p = _flow_cost_at(pts, t_end - i * W, tol)
+                if p is None:
+                    ok = False
+                    break
+                if (prev_c - p[1]) >= val:
+                    ok = False
+                    break
+                prev_c = p[1]
+            if ok:
+                hits.append('连续%d轮消耗<%g元' % (rnd, val))
+            continue
+        p1 = _flow_cost_at(pts, t_end - W, tol)
+        p2 = _flow_cost_at(pts, t_end - 2.0 * W, tol)
+        if p1 is None or p2 is None:
+            continue
+        dt1 = (t_end - p1[0]) / 60.0
+        dt2 = (p1[0] - p2[0]) / 60.0
+        if dt1 < 0.4 or dt2 < 0.4:
+            continue
+        v_cur = (c_end - p1[1]) / dt1
+        v_prev = (p1[1] - p2[1]) / dt2
+        if v_prev <= 0:
+            continue
+        if mv > 0 and v_prev < mv:
+            continue
+        dp = (v_prev - v_cur) / v_prev * 100.0
+        da = v_prev - v_cur
+        if kind == 'amt':
+            if da >= val:
+                hits.append('环比%g分降%g元/分' % (win, round(da, 2)))
+                if dp > max_drop:
+                    max_drop = dp
+        else:
+            if dp >= val:
+                hits.append('环比%g分↓%.0f%%' % (win, dp))
+                if dp > max_drop:
+                    max_drop = dp
+    if hits:
+        r['rebuild'] = True
+        r['flow_hits'] = hits[:3]
+    r['flow_drop'] = round(max_drop, 1) if max_drop > 0 else 0.0
+
+
+def apply_flow_rules_to_monitor(mon, now, rules=None):
+    """按当前规则 + 当天样本重判该直播间全部任务行（规则改动 / 启动加载后用）。返回被推荐重建的行。"""
+    rs = rules if rules is not None else (store.get('flow_rules') or [])
+    fd = flow_day_roll(mon.get('flow_day'), now) if isinstance(mon.get('flow_day'), dict) else None
+    if fd is None:
+        return []
+    samples = fd.get('samples') or {}
+    out = []
+    for r in (mon.get('rows') or []):
+        k = str(r.get('id') or r.get('name') or '')
+        try:
+            eval_flow_row(r, samples.get(k) or [], now, rs)
+        except Exception:
+            pass
+        if r.get('rebuild'):
+            out.append(r)
+    return out
+
+
 def rule_matches(rule, budget):
     """budget 是否落在该规则的预算范围内（边界严格按 min_inc / max_inc 判断）。"""
     b = float(budget or 0.0)
@@ -2363,6 +2845,7 @@ def process_report(payload):
         'title': str(p.get('title') or '')[:40],
         'url': str(p.get('url') or '')[:400],
         'monitor': bool(p.get('monitor')),
+        'cand': bool(p.get('cand', p.get('monitor'))),
         'detail': bool(p.get('detail')),
         'has_table': bool(p.get('hasTable')),
         'has_name': bool(p.get('hasName')),
@@ -2544,6 +3027,34 @@ def process_report(payload):
             if (abs((_pr.get('budget') or 0.0) - _r['budget']) > 0.005 or
                     abs((_pr.get('pct') or 0.0) - _r['pct']) > 0.05):
                 vals_changed.append({'name': _r.get('name') or _k, 'old': _pr, 'new': _r})
+        # 流速监测（多规则 + 当天全天数据）：本轮（时间, 消耗）记入当天样本 → 按规则评测每条任务 → 命中则推荐重建
+        try:
+            _fday = flow_day_roll(mon.get('flow_day'), now)
+            _fsamp = flow_samples_add(_fday.get('samples') or {}, rows, now)
+            mon['flow_day'] = {'date': _fday.get('date') or '', 'samples': _fsamp}
+            _frules = [dict(x) for x in (store.get('flow_rules') or [])]
+            for _r in rows:
+                _fk = str(_r.get('id') or _r.get('name') or '')
+                eval_flow_row(_r, _fsamp.get(_fk) or [], now, _frules)
+            _frebuilt = [r for r in rows if r.get('rebuild')]
+        except Exception:
+            _frebuilt = []
+            write_crash_log('flow eval:\n' + traceback.format_exc())
+        need_save = True
+        flow_log = ''
+        if _frebuilt:
+            _fkey = '|'.join(sorted((r.get('id') or r.get('name') or '') for r in _frebuilt))
+            if _fkey != (mon.get('last_flow_key') or ''):
+                mon['last_flow_key'] = _fkey
+                flow_log = ('[%s] 流速异常 · 推荐重建 %d 条计划：%s'
+                            % (mon_display(mon) or key, len(_frebuilt),
+                               '；'.join('%s %s（本轮 %.2f 元/分）'
+                                        % (str(r.get('name') or r.get('id'))[:18],
+                                           '/'.join(r.get('flow_hits') or []) or '流速异常',
+                                           float(r.get('flow') or 0.0))
+                                        for r in _frebuilt[:3])))
+        elif mon.get('last_flow_key'):
+            mon['last_flow_key'] = ''
         mon['rows'] = rows
         # 本轮各任务的 ROI 留作下一轮的「上一轮数据」（ROI 比上一轮下降 规则用）
         mon['roi_prev_map'] = {(_r.get('id') or _r.get('name')): _r.get('roi')
@@ -2690,6 +3201,8 @@ def process_report(payload):
         log(empty_log)
     if auto_log:
         log(auto_log)
+    if flow_log:
+        log(flow_log)
     opened = payload.get('opened') or []
     if opened:
         log('[%s] 自动补开后台标签：%s' % (label, ', '.join(opened)))
@@ -2739,6 +3252,9 @@ def process_report(payload):
         % (label, len(red_hits), hits_rule_brief(red_hits),
            '' if focus_red else '（重复提醒：不再切浏览器）'))
     if not focus_red:
+        return
+    if not alert_fx_now().get('red_focus', True):
+        log('[%s] 预警效果设置：已关闭「自动切到命中任务的浏览器」，本次不自动切换' % label)
         return
     # 预警触发即自动调动命中任务所在的浏览器：窗口置前 → 切到专门看调控的页面 → 保持最大化 → 圈选命中任务
     try:
@@ -2951,6 +3467,8 @@ class Handler(BaseHTTPRequestHandler):
                         'opening': bool(m.get('open_ts') and time.time() - float(m.get('open_ts') or 0) < 30),
                         'ext_ver': m.get('ext_ver') or '',
                         'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                        'bind_url': m.get('bind_url') or '',
+                        'mon_urls': list(m.get('mon_urls') or []),
                         'saved': True,
                     } for k, m in store['monitors'].items()],
                     'deleted': [{'id': d.get('id') or '', 'name': d.get('name') or '',
@@ -2966,6 +3484,14 @@ class Handler(BaseHTTPRequestHandler):
                     'app_version': APP_VERSION,
                     'update_state': _ust,
                     'update_msg': _umsg,
+                    'flow_rules': sanitize_flow_rules(store.get('flow_rules')),
+                    'sound_cfg': sanitize_sound_cfg(store.get('sound_cfg')),
+                    'alert_fx': sanitize_alert_fx(store.get('alert_fx')),
+                    'rebuilds': [{'monitor': r.get('monitor') or '', 'id': r.get('id') or '',
+                                  'name': r.get('name') or '', 'live': r.get('live') or '',
+                                  'flow': r.get('flow'), 'flow_hits': list(r.get('flow_hits') or []),
+                                  'flow_drop': r.get('flow_drop'), 'balance': r.get('balance')}
+                                 for r in (store.get('rebuilds') or [])],
                     'warn_orange': store['warn_orange'],
                     'warn_red': store['warn_red'],
                     'rules': rule_payload(),
@@ -2984,6 +3510,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif urlparse(self.path).path == '/moncfg':
+            # 扩展每轮采集前读取：各账号「直播间设置」里勾选的监控网页（URL 键列表）；没勾选/空 = 不限制（刷新全部监控页）
+            qs = parse_qs(urlparse(self.path).query or '')
+            _bid = str((qs.get('bid') or [''])[0]).strip()
+            _accts = {}
+            with lock:
+                for _m in store['monitors'].values():
+                    if _bid and str(_m.get('browser_id') or '') != _bid:
+                        continue
+                    _a = str(_m.get('acct') or '')
+                    _mu = [str(x) for x in (_m.get('mon_urls') or []) if x]
+                    if _a and _mu:
+                        _accts[_a] = _mu
+            _body = json.dumps({'ok': True, 'accts': _accts}, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(_body)))
+            self.end_headers()
+            self.wfile.write(_body)
         elif self.path == '/demo':
             ui_queue.put(('demo', None))
             self.send_response(200)
@@ -3189,7 +3736,7 @@ class Btn(tk.Label):
                          padx=18, pady=8, cursor='hand2', width=width,
                          highlightbackground=LINE, highlightthickness=0 if primary else 1, **kw)
         self._bg, self._hover, self._cmd = bg, hover, command
-        self.bind('<Button-1>', lambda e: self._cmd())
+        self.bind('<Button-1>', lambda e: (play_click_sound(), self._cmd()))
         self.bind('<Enter>', lambda e: self.configure(bg=self._hover))
         self.bind('<Leave>', lambda e: self.configure(bg=self._bg))
 
@@ -3286,8 +3833,9 @@ class AlertWindow:
                 buf[j:j + 4] = p
         return bytes(buf)
 
-    def __init__(self, app, hits, red_pct):
+    def __init__(self, app, hits, red_pct, level='red', ring=True, tip=True):
         self.app = app
+        self.level = 'orange' if level == 'orange' else 'red'
         self.hits = hits
         self.red_pct = red_pct
         self._closed = False
@@ -3295,32 +3843,33 @@ class AlertWindow:
         self._hbitmap = None
         self._alpha_level = 255
         self._t = 0.0
+        self.w = None
+        self.tip = None
+        self._tip_on = bool(tip)
 
         u = ctypes.windll.user32
         sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
         self._sw, self._sh = sw, sh
 
-        # ① 发光外圈窗口：无边框置顶铺满屏幕，然后用分层窗口承载带 alpha 的光晕图
-        self.w = tk.Toplevel(app)
-        apply_icon(self.w)
-        self.w.overrideredirect(True)
-        self.w.attributes('-topmost', True)
-        self.w.geometry('%dx%d+0+0' % (sw, sh))
-        self.w.configure(bg='#000000')
-        self.w.update_idletasks()
-        self._hwnd = u.GetAncestor(self.w.winfo_id(), 2)
-        self._init_ring()
-        self.w.bind('<Escape>', lambda e: self.close())
+        # ① 发光外圈窗口：无边框置顶铺满屏幕，分层窗口承载带 alpha 的光晕图（仅红色 + 开启「全屏红色提醒」时）
+        if ring and self.level == 'red':
+            self.w = tk.Toplevel(app)
+            apply_icon(self.w)
+            self.w.overrideredirect(True)
+            self.w.attributes('-topmost', True)
+            self.w.geometry('%dx%d+0+0' % (sw, sh))
+            self.w.configure(bg='#000000')
+            self.w.update_idletasks()
+            self._hwnd = u.GetAncestor(self.w.winfo_id(), 2)
+            self._init_ring()
+            self.w.bind('<Escape>', lambda e: self.close())
 
-        # ② 顶部提示条（独立小窗，可点关闭）
-        self._build_tip()
+        # ② 顶部提示条（独立小窗，可点关闭；「软件弹窗提醒」）
+        if tip:
+            self._build_tip()
 
-        self._pulse()
-        if winsound:
-            try:
-                winsound.MessageBeep(winsound.MB_ICONHAND)
-            except Exception:
-                pass
+        if self.w is not None:
+            self._pulse()
 
     def _init_ring(self):
         u = ctypes.windll.user32
@@ -3390,7 +3939,7 @@ class AlertWindow:
 
     def _pulse(self):
         """同色红柔和呼吸：只改整体 alpha 系数，不换色"""
-        if self._closed or not self.w.winfo_exists():
+        if self._closed or self.w is None or not self.w.winfo_exists():
             return
         self._t += 0.085
         val = 0.74 + 0.26 * (0.5 + 0.5 * math.sin(self._t))
@@ -3406,6 +3955,12 @@ class AlertWindow:
         n = len(hits)
         rows = hits[:5]
         extra = n - len(rows)
+        is_o = (self.level == 'orange')
+        c_bg = '#C2660A' if is_o else '#C81E28'
+        c_row = '#A9580A' if is_o else '#B01821'
+        c_dim = '#FFE7C7' if is_o else '#FFD9DA'
+        c_acc = '#FFD98A' if is_o else '#FFE27A'
+        c_chip_bg = '#FFE9CC' if is_o else '#FFE1E2'
         W = min(self._sw - 160, 980)
         th = 52 + len(rows) * 40 + (26 if extra > 0 else 0) + 10 + 50   # + 底部两行规则脚注
         tx = (self._sw - W) // 2
@@ -3414,31 +3969,32 @@ class AlertWindow:
         self.tip.overrideredirect(True)
         self.tip.attributes('-topmost', True)
         self.tip.geometry('%dx%d+%d+%d' % (W, th, tx, ty))
-        self.tip.configure(bg='#C81E28')
+        self.tip.configure(bg=c_bg)
 
         # 标题行
-        head = tk.Frame(self.tip, bg='#C81E28')
+        head = tk.Frame(self.tip, bg=c_bg)
         head.pack(fill='x', padx=18, pady=(10, 8))
-        tk.Label(head, text='● 预算预警', font=(F_UI, 12, 'bold'),
-                 fg='#FFFFFF', bg='#C81E28').pack(side='left')
-        tk.Label(head, text='  %d 条任务达到红色预警线，点「去改预算」直接定位：' % n,
-                 font=(F_UI, 10), fg='#FFD9DA', bg='#C81E28').pack(side='left')
+        tk.Label(head, text=('● 橙色预警' if is_o else '● 预算预警'), font=(F_UI, 12, 'bold'),
+                 fg='#FFFFFF', bg=c_bg).pack(side='left')
+        _sub = ('  %d 条任务达到橙色预警线（仅软件内提示），点「去改预算」直接定位：' % n
+                if is_o else '  %d 条任务达到红色预警线，点「去改预算」直接定位：' % n)
+        tk.Label(head, text=_sub, font=(F_UI, 10), fg=c_dim, bg=c_bg).pack(side='left')
         close = tk.Label(head, text=' 关闭 ✕ ', font=(F_UI, 9, 'bold'),
-                         fg='#C81E28', bg='#FFFFFF', cursor='hand2')
+                         fg=c_bg, bg='#FFFFFF', cursor='hand2')
         close.pack(side='right')
         close.bind('<Button-1>', lambda e: self.close())
 
         # 命中计划清单：直播间 + 名称 + 触发规则 + 已用占比 + 余额 + 去改预算
         for h in rows:
-            r = tk.Frame(self.tip, bg='#B01821', height=34)
+            r = tk.Frame(self.tip, bg=c_row, height=34)
             r.pack(fill='x', padx=14, pady=(0, 6))
             r.pack_propagate(False)
             room = str(h.get('live') or h.get('account') or '').strip()
             if room:
                 if len(room) > 9:
                     room = room[:8] + '…'
-                tk.Label(r, text=' ' + room + ' ', font=(F_UI, 8, 'bold'), fg='#B01821',
-                         bg='#FFE1E2', padx=4, pady=1).pack(side='left', padx=(10, 6))
+                tk.Label(r, text=' ' + room + ' ', font=(F_UI, 8, 'bold'), fg=c_bg,
+                         bg=c_chip_bg, padx=4, pady=1).pack(side='left', padx=(10, 6))
             pt = ptype_of(h)
             if pt:
                 if pt == '控成本':
@@ -3450,35 +4006,35 @@ class AlertWindow:
             name = str(h.get('name') or h.get('id') or '未命名')
             if len(name) > 13:
                 name = name[:12] + '…'
-            tk.Label(r, text=name, font=(F_UI, 10), fg='#FFFFFF', bg='#B01821',
+            tk.Label(r, text=name, font=(F_UI, 10), fg='#FFFFFF', bg=c_row,
                      anchor='w').pack(side='left', padx=(0, 8))
-            go = tk.Label(r, text=' 去改预算 → ', font=(F_UI, 9, 'bold'), fg='#C81E28',
+            go = tk.Label(r, text=' 去改预算 → ', font=(F_UI, 9, 'bold'), fg=c_bg,
                           bg='#FFFFFF', cursor='hand2')
             go.pack(side='right', padx=(8, 8), pady=5)
             go.bind('<Button-1>', lambda e, hit=h: self.app.jump_and_mark(hit, alert=self))
             bal = h.get('balance')
             tk.Label(r, text='余额 %s 元' % ('%.2f' % float(bal) if bal is not None else '—'),
-                     font=(F_UI, 9), fg='#FFD9DA', bg='#B01821').pack(side='right', padx=(4, 10))
+                     font=(F_UI, 9), fg=c_dim, bg=c_row).pack(side='right', padx=(4, 10))
             pct = h.get('pct')
             tk.Label(r, text=('已用 %.1f%%' % float(pct)) if pct is not None else '—',
-                     font=(F_UI, 10, 'bold'), fg='#FFE27A', bg='#B01821').pack(side='right', padx=(4, 12))
+                     font=(F_UI, 10, 'bold'), fg=c_acc, bg=c_row).pack(side='right', padx=(4, 12))
             rv = h.get('roi')
             if rv is not None:
                 try:
                     tk.Label(r, text=('ROI %.2f' % float(rv)), font=(F_UI, 9, 'bold'),
-                             fg='#FFD9DA', bg='#B01821').pack(side='right', padx=(4, 8))
+                             fg=c_dim, bg=c_row).pack(side='right', padx=(4, 8))
                 except (TypeError, ValueError):
                     pass
             tag = str(h.get('rule_tag') or '')
             if tag:
-                tk.Label(r, text=tag, font=(F_UI, 8), fg='#FFD9DA', bg='#B01821').pack(side='right', padx=(4, 6))
+                tk.Label(r, text=tag, font=(F_UI, 8), fg=c_dim, bg=c_row).pack(side='right', padx=(4, 6))
 
         if extra > 0:
             tk.Label(self.tip, text='另有 %d 条命中任务，见主面板列表' % extra,
-                     font=(F_UI, 9), fg='#FFD9DA', bg='#C81E28').pack(anchor='w', padx=22, pady=(0, 6))
+                     font=(F_UI, 9), fg=c_dim, bg=c_bg).pack(anchor='w', padx=22, pady=(0, 6))
         # 规则脚注：命中依据的档位规则一目了然（两行，确保不截断）
-        tk.Label(self.tip, text=rules_brief(), font=(F_UI, 8), fg='#FFD9DA',
-                 bg='#C81E28', anchor='w', justify='left').pack(fill='x', padx=20, pady=(2, 0))
+        tk.Label(self.tip, text=rules_brief(), font=(F_UI, 8), fg=c_dim,
+                 bg=c_bg, anchor='w', justify='left').pack(fill='x', padx=20, pady=(2, 0))
         self.tip.bind('<Escape>', lambda e: self.close())
 
     def update_hits(self, hits, red_pct=None):
@@ -3492,6 +4048,8 @@ class AlertWindow:
         self.hits = hits
         if red_pct is not None:
             self.red_pct = red_pct
+        if not getattr(self, '_tip_on', False):
+            return
         try:
             if getattr(self, 'tip', None) is not None and self.tip.winfo_exists():
                 self.tip.destroy()
@@ -3516,7 +4074,13 @@ class AlertWindow:
                 self._memdc = None
         except Exception:
             pass
-        self.app.alert_win = None
+        try:
+            if getattr(self.app, 'alert_win', None) is self:
+                self.app.alert_win = None
+            if getattr(self.app, 'orange_win', None) is self:
+                self.app.orange_win = None
+        except Exception:
+            pass
 
 
 class LogWindow:
@@ -3664,7 +4228,7 @@ def _mini_btn(master, text, cmd, primary=False, danger=False):
     hover = '#F26065' if primary else ('#F9D9DA' if danger else '#E7EBF0')
     lb = tk.Label(master, text=text, font=(F_UI, 9), bg=bg, fg=fg,
                   padx=11, pady=5, cursor='hand2')
-    lb.bind('<Button-1>', lambda e: cmd())
+    lb.bind('<Button-1>', lambda e: (play_click_sound(), cmd()))
     lb.bind('<Enter>', lambda e, w=lb, h=hover: w.configure(bg=h))
     lb.bind('<Leave>', lambda e, w=lb, b=bg: w.configure(bg=b))
     return lb
@@ -4059,11 +4623,14 @@ def _scroll_area(parent, bg=SURFACE):
 
 
 class SettingsWindow(tk.Toplevel):
-    """设置窗口：把全部规则设置归类成 4 页 —— 预算预警规则 / 调控支付ROI规则 / 通用设置 / 版本与更新。"""
+    """设置窗口：全部设置归类 —— 预算规则 / ROI 规则 / 流速推荐重建 / 预警效果 / 音效设置 / 通用设置 / 版本与更新。"""
 
     PAGES = (
         ('budget', '预算预警规则', '预算范围 · 占比 / 余额'),
         ('roi', '调控支付ROI规则', '消耗前提 · 阈值 / 降幅'),
+        ('flow', '流速推荐重建', '多规则 · 当天全天数据'),
+        ('alertfx', '预警效果', '全屏 · 弹窗 · 自动切换'),
+        ('sound', '音效设置', '按键音 · 预警音自定义'),
         ('general', '通用设置', '提醒间隔 · 暂停 · 预览'),
         ('update', '版本与更新', '检测 GitHub 新版本'),
     )
@@ -4092,7 +4659,7 @@ class SettingsWindow(tk.Toplevel):
         head = tk.Frame(self, bg=BG)
         head.pack(fill='x', padx=22, pady=(18, 12))
         tk.Label(head, text='设置', font=(F_UI, 16, 'bold'), fg=TEXT, bg=BG).pack(side='left')
-        tk.Label(head, text='预警规则 · 通用选项 · 版本更新 全部归类在这里',
+        tk.Label(head, text='预警规则 · 预警效果 · 音效 · 版本更新 都归类在这里',
                  font=(F_UI, 9), fg=MUTED, bg=BG).pack(side='left', padx=(12, 0), pady=(6, 0))
         Btn(head, '完成', self.close, width=5).pack(side='right')
 
@@ -4136,7 +4703,8 @@ class SettingsWindow(tk.Toplevel):
             if k != key:
                 pg.pack_forget()
         if key not in self._pages:
-            cls = {'budget': BudgetRulesPage, 'roi': RoiRulesPage,
+            cls = {'budget': BudgetRulesPage, 'roi': RoiRulesPage, 'flow': FlowRulesPage,
+                   'alertfx': AlertFxPage, 'sound': SoundPage,
                    'general': GeneralSettingsPage, 'update': UpdatePage}[key]
             self._pages[key] = cls(self.panel, self.app, self)
         pg = self._pages[key]
@@ -4390,6 +4958,477 @@ class RoiRulesPage(tk.Frame):
         self.app.toggle_roi_rule(rr.get('id'))
 
 
+class FlowRulesPage(tk.Frame):
+    """设置 → 流速推荐重建：多规则自定义（新建 / 编辑 / 删除 / 启停）+ 当天全天数据统计。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        head = tk.Frame(self, bg=SURFACE)
+        head.pack(fill='x', padx=20, pady=(16, 4))
+        Btn(head, '＋ 新建流速规则', self.add_rule, primary=True, width=11).pack(side='right')
+        htxt = tk.Frame(head, bg=SURFACE)
+        htxt.pack(side='left', fill='x', expand=True)
+        tk.Label(htxt, text='流速推荐重建（多规则）', font=(F_UI, 14, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w')
+        tk.Label(htxt, text='每轮采集把每条计划的（时间, 调控消耗）记入当天全天数据；每条规则独立判断，命中任一规则 → 预警列表显示「建议重建」',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE, justify='left',
+                 wraplength=560).pack(anchor='w', pady=(3, 0))
+
+        self.wrap, self.inner = _scroll_area(self)
+        self.wrap.pack(fill='both', expand=True, padx=20, pady=(8, 6))
+        self.stat_lbl = tk.Label(self, text='', font=(F_UI, 9), fg=MUTED, bg=SURFACE, anchor='w')
+        self.stat_lbl.pack(anchor='w', padx=20, pady=(0, 2))
+        tk.Label(self, text='说明：流速 =（本轮调控消耗 − 上一轮调控消耗）÷ 间隔分钟（元/分钟）；「环比对比时间」= 最近 X 分钟的流速 对比 之前 X 分钟的流速；'
+                            '「多轮消耗过低」= 连续 N 个 X 分钟窗口每轮新增消耗都低于阈值。当天数据换天清零，重启软件仍保留当天记录。',
+                 font=(F_UI, 8), fg=DIM, bg=SURFACE, justify='left', wraplength=720,
+                 anchor='w').pack(anchor='w', padx=20, pady=(0, 12))
+        self.render()
+
+    def on_show(self):
+        self.render()
+
+    def render(self):
+        for ch in self.inner.winfo_children():
+            ch.destroy()
+        with lock:
+            rules = [dict(r) for r in (store.get('flow_rules') or [])]
+            n_tasks, n_pts, last_ts = 0, 0, 0.0
+            for _m in (store.get('monitors') or {}).values():
+                sm = (flow_day_roll(_m.get('flow_day'), time.time()).get('samples') or {})
+                for _k, _pts in sm.items():
+                    if not _pts:
+                        continue
+                    n_tasks += 1
+                    n_pts += len(_pts)
+                    try:
+                        last_ts = max(last_ts, float(_pts[-1][0]))
+                    except Exception:
+                        pass
+        if last_ts:
+            self.stat_lbl.configure(text='当天数据：%s · 已记录 %d 条计划 / %d 个采样点 · 最新采样 %s'
+                                         % (datetime.fromtimestamp(last_ts).strftime('%Y-%m-%d'), n_tasks, n_pts,
+                                            datetime.fromtimestamp(last_ts).strftime('%H:%M:%S')))
+        else:
+            self.stat_lbl.configure(text='当天数据：暂无采样（等下一轮上报后自动记录）')
+        if not rules:
+            tk.Label(self.inner, text='还没有流速规则 —— 点右上角「＋ 新建流速规则」添加（例如：环比 15 分钟流速下降 ≥ 40% → 推荐重建）。\n'
+                                     '当前没有任何流速规则：不会推荐重建。',
+                     font=(F_UI, 10), fg=DIM, bg=SURFACE, justify='left', padx=14, pady=18).pack(anchor='w')
+            return
+        for i, rr in enumerate(rules):
+            en = bool(rr.get('enabled', True))
+            box = tk.Frame(self.inner, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+            box.pack(fill='x', padx=14, pady=(12 if i == 0 else 0, 10))
+            btns = tk.Frame(box, bg=SURFACE)
+            btns.pack(side='right', padx=12, pady=10)
+            _mini_btn(btns, '编辑', lambda r=rr: self.on_edit(r)).pack(side='left', padx=(0, 8))
+            _mini_btn(btns, ('停用' if en else '启用'), lambda r=rr: self.on_toggle(r)).pack(side='left', padx=(0, 8))
+            _mini_btn(btns, '删除', lambda r=rr: self.on_delete(r), danger=True).pack(side='left')
+            left = tk.Frame(box, bg=SURFACE)
+            left.pack(side='left', fill='x', expand=True, padx=14, pady=10)
+            tk.Label(left, text=('● 规则 %d　·　%s' % (i + 1, '启用' if en else '停用')),
+                     font=(F_UI, 10, 'bold'), fg=(TEXT if en else MUTED), bg=SURFACE).pack(anchor='w')
+            tk.Label(left, text=flow_rule_desc(rr), font=(F_UI, 9), fg=(TEXT if en else DIM),
+                     bg=SURFACE, anchor='w', justify='left',
+                     wraplength=480).pack(anchor='w', pady=(4, 0))
+
+    def add_rule(self):
+        FlowRuleEditWindow(self, self.app, None)
+
+    def on_edit(self, rr):
+        FlowRuleEditWindow(self, self.app, rr)
+
+    def on_delete(self, rr):
+        if messagebox.askokcancel('删除流速规则', '删除这条流速规则？\n%s' % flow_rule_desc(rr),
+                                  parent=self.winfo_toplevel()):
+            self.app.delete_flow_rule(rr.get('id'))
+
+    def on_toggle(self, rr):
+        self.app.toggle_flow_rule(rr.get('id'))
+
+
+class FlowRuleEditWindow(tk.Toplevel):
+    """新建 / 编辑一条流速推荐重建规则：环比对比时间 / 已消耗金额前置条件 / 最低基准流速 / 触发条件。"""
+
+    def __init__(self, parent, app, rule=None):
+        super().__init__(parent)
+        self.app = app
+        self.orig = dict(rule) if rule else None
+        self.result = None
+        self.title('编辑流速规则' if rule else '新建流速规则')
+        apply_icon(self)
+        self.configure(bg=SURFACE)
+        self.resizable(False, False)
+        self.transient(parent)
+        self._build()
+        self.update_idletasks()
+        w = max(660, self.winfo_reqwidth())
+        h = max(430, self.winfo_reqheight())
+        _center_popup(self, parent, w, h)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.protocol('WM_DELETE_WINDOW', self.destroy)
+        self.bind('<Escape>', lambda e: self.destroy())
+
+    def _build(self):
+        wrap = tk.Frame(self, bg=SURFACE)
+        wrap.pack(fill='both', expand=True, padx=26, pady=(18, 8))
+        tk.Label(wrap, text=self.title(), font=(F_UI, 14, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        tk.Label(wrap, text='当下面条件满足时，该计划会在主界面预警列表显示「建议重建」。',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE).pack(anchor='w', pady=(3, 12))
+
+        f1 = tk.Frame(wrap, bg=SURFACE)
+        f1.pack(fill='x')
+        tk.Label(f1, text='环比对比时间', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        r1 = tk.Frame(f1, bg=SURFACE)
+        r1.pack(fill='x')
+        self.win_pre = tk.Label(r1, text='最近', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.win_pre.pack(side='left')
+        self.win_var = tk.StringVar()
+        tk.Entry(r1, textvariable=self.win_var, width=6, font=(F_NUM, 11), bg=SURFACE2, fg=TEXT,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE, highlightthickness=1, bd=0,
+                 justify='center').pack(side='left', padx=6, ipady=4)
+        self.win_post = tk.Label(r1, text='', font=(F_UI, 9), fg=MUTED, bg=SURFACE)
+        self.win_post.pack(side='left')
+
+        f2 = tk.Frame(wrap, bg=SURFACE)
+        f2.pack(fill='x', pady=(12, 0))
+        tk.Label(f2, text='前置条件', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        r2 = tk.Frame(f2, bg=SURFACE)
+        r2.pack(fill='x')
+        tk.Label(r2, text='该计划已消耗金额（调控消耗）≥', font=(F_UI, 10), fg=TEXT, bg=SURFACE).pack(side='left')
+        self.mc_var = tk.StringVar()
+        tk.Entry(r2, textvariable=self.mc_var, width=8, font=(F_NUM, 11), bg=SURFACE2, fg=TEXT,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE, highlightthickness=1, bd=0,
+                 justify='center').pack(side='left', padx=6, ipady=4)
+        tk.Label(r2, text='元 才判（0 = 不限制）', font=(F_UI, 10), fg=TEXT, bg=SURFACE).pack(side='left')
+        r2b = tk.Frame(f2, bg=SURFACE)
+        r2b.pack(fill='x', pady=(8, 0))
+        self.mv_pre = tk.Label(r2b, text='前一段流速基准 ≥', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.mv_pre.pack(side='left')
+        self.mv_var = tk.StringVar()
+        self.mv_entry = tk.Entry(r2b, textvariable=self.mv_var, width=6, font=(F_NUM, 11), bg=SURFACE2, fg=TEXT,
+                                 insertbackground=TEXT, relief='flat', highlightbackground=LINE,
+                                 highlightthickness=1, bd=0, justify='center')
+        self.mv_entry.pack(side='left', padx=6, ipady=4)
+        self.mv_post = tk.Label(r2b, text='', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.mv_post.pack(side='left')
+
+        f3 = tk.Frame(wrap, bg=SURFACE)
+        f3.pack(fill='x', pady=(12, 0))
+        tk.Label(f3, text='触发条件（命中任一启用规则即推荐重建）', font=(F_UI, 10, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        self.kind_var = tk.StringVar(value='pct')
+        krow = tk.Frame(f3, bg=SURFACE)
+        krow.pack(fill='x')
+        for txt, val in (('环比下降比例（%）', 'pct'), ('环比下降金额（元/分钟）', 'amt'),
+                         ('多轮每轮消耗金额过低（元）', 'low')):
+            tk.Radiobutton(krow, text=txt, variable=self.kind_var, value=val, command=self._sync_kind,
+                           font=(F_UI, 10), fg=TEXT, bg=SURFACE, activebackground=SURFACE,
+                           activeforeground=TEXT, selectcolor=SURFACE, highlightthickness=0,
+                           bd=0, padx=0, pady=3).pack(side='left', padx=(0, 14))
+        trow = tk.Frame(f3, bg=SURFACE)
+        trow.pack(fill='x', pady=(6, 0))
+        self.val_pre = tk.Label(trow, text='下降 ≥', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.val_pre.pack(side='left')
+        self.val_var = tk.StringVar(value='40')
+        tk.Entry(trow, textvariable=self.val_var, width=7, font=(F_NUM, 11), bg=SURFACE2, fg=TEXT,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE, highlightthickness=1, bd=0,
+                 justify='center').pack(side='left', padx=6, ipady=4)
+        self.val_post = tk.Label(trow, text='%', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.val_post.pack(side='left')
+        self.rnd_row = tk.Frame(f3, bg=SURFACE)
+        tk.Label(self.rnd_row, text='连续', font=(F_UI, 10), fg=TEXT, bg=SURFACE).pack(side='left')
+        self.rnd_var = tk.StringVar(value='3')
+        tk.Entry(self.rnd_row, textvariable=self.rnd_var, width=5, font=(F_NUM, 11), bg=SURFACE2, fg=TEXT,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE, highlightthickness=1, bd=0,
+                 justify='center').pack(side='left', padx=6, ipady=4)
+        tk.Label(self.rnd_row, text='轮都低于这个金额', font=(F_UI, 10), fg=TEXT, bg=SURFACE).pack(side='left')
+
+        self.hint_l = tk.Label(wrap, text='', font=(F_UI, 8), fg=MUTED, bg=SURFACE, justify='left',
+                               wraplength=580)
+        self.hint_l.pack(anchor='w', pady=(10, 0))
+
+        self.en_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(wrap, text='启用这条流速规则', variable=self.en_var, font=(F_UI, 10),
+                       fg=TEXT, bg=SURFACE, activebackground=SURFACE, selectcolor=SURFACE,
+                       highlightthickness=0, bd=0).pack(anchor='w', pady=(10, 0))
+
+        self.err_l = tk.Label(wrap, text='', font=(F_UI, 9), fg=ACCENT_D, bg=SURFACE, anchor='w')
+        self.err_l.pack(fill='x', pady=(4, 0))
+
+        brow = tk.Frame(self, bg=SURFACE)
+        brow.pack(fill='x', padx=26, pady=(0, 16))
+        _mini_btn(brow, '取消', self.destroy).pack(side='right')
+        _mini_btn(brow, '保存规则', self.save, primary=True).pack(side='right', padx=(0, 10))
+
+        if self.orig:
+            rl = self.orig
+            self.win_var.set('%g' % float(rl.get('win_min') or 15))
+            self.mc_var.set('%g' % float(rl.get('min_cost') or 0))
+            self.mv_var.set('%g' % float(rl.get('min_v') or 0))
+            self.kind_var.set(str(rl.get('kind') or 'pct'))
+            self.val_var.set('%g' % float(rl.get('value') or 40))
+            self.rnd_var.set('%d' % int(rl.get('rounds') or 3))
+            self.en_var.set(bool(rl.get('enabled', True)))
+        else:
+            self.win_var.set('15')
+            self.mc_var.set('0')
+            self.mv_var.set('0.5')
+            self.kind_var.set('pct')
+            self.val_var.set('40')
+            self.rnd_var.set('3')
+        self._sync_kind(first=True)
+
+    def _sync_kind(self, first=False):
+        k = self.kind_var.get()
+        try:
+            cur = float(str(self.val_var.get()).strip())
+        except (TypeError, ValueError):
+            cur = None
+        if k == 'low':
+            self.win_pre.configure(text='每轮时长：')
+            self.win_post.configure(text='分钟 为 1 轮（多轮数据检测：看最近连续几轮每轮新增消耗）')
+            self.mv_pre.configure(text='（消耗过低规则不使用基准流速）')
+            self.mv_entry.configure(state='disabled', bg='#EEF1F4', fg=DIM)
+            self.mv_post.configure(text='')
+            self.val_pre.configure(text='每轮新增消耗 <')
+            self.val_post.configure(text='元')
+            if cur in (None, 40.0, 0.5):
+                self.val_var.set('10')
+            self.rnd_row.pack(anchor='w', pady=(8, 0))
+            self.hint_l.configure(text='例子：每轮 5 分钟、连续 3 轮、每轮新增消耗 < 10 元 → 计划几乎不消耗 / 跑不动 → 推荐重建。')
+        else:
+            self.win_pre.configure(text='最近')
+            self.win_post.configure(text='分钟（最近 X 分钟的流速 对比 之前 X 分钟的流速）')
+            self.mv_pre.configure(text='前一段流速基准 ≥')
+            self.mv_entry.configure(state='normal', bg=SURFACE2, fg=TEXT)
+            self.mv_post.configure(text='元/分钟 才判（0 = 不限制；过滤小额噪音）')
+            self.rnd_row.pack_forget()
+            if k == 'amt':
+                self.val_pre.configure(text='流速下降 ≥')
+                self.val_post.configure(text='元/分钟')
+                if cur in (None, 40.0):
+                    self.val_var.set('0.5')
+                self.hint_l.configure(text='例子：最近 15 分钟流速 比 之前 15 分钟 下降 ≥ 0.5 元/分钟 → 推荐重建。')
+            else:
+                self.val_pre.configure(text='下降 ≥')
+                self.val_post.configure(text='%')
+                if cur in (None, 0.5, 10.0):
+                    self.val_var.set('40')
+                self.hint_l.configure(text='例子：最近 15 分钟流速 比 之前 15 分钟 下降 ≥ 40% → 推荐重建。')
+
+    def save(self):
+        try:
+            win = float(str(self.win_var.get()).strip())
+        except (TypeError, ValueError):
+            self.err_l.configure(text='⚠ 环比对比时间必须是数字（分钟）')
+            return
+        try:
+            mc = float(str(self.mc_var.get()).strip() or '0')
+            mv = 0.0 if self.kind_var.get() == 'low' else float(str(self.mv_var.get()).strip() or '0')
+            val = float(str(self.val_var.get()).strip())
+        except (TypeError, ValueError):
+            self.err_l.configure(text='⚠ 金额 / 流速 / 阈值 必须是数字')
+            return
+        kind = self.kind_var.get() or 'pct'
+        try:
+            rnd = int(float(str(self.rnd_var.get()).strip() or '3'))
+        except (TypeError, ValueError):
+            self.err_l.configure(text='⚠ 连续轮数必须是数字')
+            return
+        rid = (self.orig or {}).get('id') or ''
+        rule = normalize_flow_rule({'id': rid, 'enabled': bool(self.en_var.get()), 'win_min': win,
+                                    'min_cost': mc, 'min_v': mv, 'kind': kind, 'value': val, 'rounds': rnd})
+        if rule is None:
+            self.err_l.configure(text='⚠ 参数无效：时间 1~720 分钟；比例 1~100；金额/过低阈值 > 0；轮数 2~30；前置金额≥0')
+            return
+        if not rule.get('id'):
+            used = [x.get('id') for x in (store.get('flow_rules') or []) if isinstance(x, dict)]
+            rule['id'] = new_flow_rule_id(used)
+        self.app.save_flow_rule(rule)
+        self.destroy()
+
+
+class AlertFxPage(tk.Frame):
+    """设置 → 预警效果：红色 / 橙色预警分别可开关多种提醒方式。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        tk.Label(self, text='预警效果', font=(F_UI, 14, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(self, text='红色预警、橙色预警分别可开关多种提醒方式（软件内列表高亮始终保留）',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE).pack(anchor='w', padx=20, pady=(0, 10))
+
+        b1 = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        b1.pack(fill='x', padx=20, pady=(0, 12))
+        i1 = tk.Frame(b1, bg=SURFACE)
+        i1.pack(fill='x', padx=16, pady=14)
+        tk.Label(i1, text='红色预警（命中红色预警线）', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        self.ring_var = tk.BooleanVar(value=True)
+        self.popup_var = tk.BooleanVar(value=True)
+        self.focus_var = tk.BooleanVar(value=True)
+        for var, txt in ((self.ring_var, '全屏红色提醒：屏幕四周红色光晕（鼠标可穿透，不挡点击）'),
+                         (self.popup_var, '软件弹窗提醒：顶部提醒条（命中清单 + 去改预算按钮）'),
+                         (self.focus_var, '自动切到命中任务的浏览器：置前 + 定位调控页 + 圈选任务行')):
+            tk.Checkbutton(i1, text=txt, variable=var, font=(F_UI, 10), fg=TEXT, bg=SURFACE,
+                           activebackground=SURFACE, activeforeground=TEXT, selectcolor=SURFACE,
+                           highlightthickness=0, bd=0, anchor='w').pack(anchor='w', pady=(6, 0))
+        tk.Label(i1, text='三项全关时：红色预警只保留软件内列表红底高亮（及「音效设置」里的红色提示音）。',
+                 font=(F_UI, 8), fg=MUTED, bg=SURFACE).pack(anchor='w', pady=(6, 0))
+
+        b2 = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        b2.pack(fill='x', padx=20, pady=(0, 12))
+        i2 = tk.Frame(b2, bg=SURFACE)
+        i2.pack(fill='x', padx=16, pady=14)
+        tk.Label(i2, text='橙色预警（命中橙色预警线）', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        self.orange_popup_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(i2, text='软件弹窗提醒：顶部橙色提醒条（命中清单 + 去改预算按钮）',
+                       variable=self.orange_popup_var, font=(F_UI, 10), fg=TEXT, bg=SURFACE,
+                       activebackground=SURFACE, activeforeground=TEXT, selectcolor=SURFACE,
+                       highlightthickness=0, bd=0, anchor='w').pack(anchor='w', pady=(6, 0))
+        tk.Label(i2, text='关闭则橙色预警只在软件内列表橙底高亮，不弹窗。',
+                 font=(F_UI, 8), fg=MUTED, bg=SURFACE).pack(anchor='w', pady=(4, 0))
+
+        btns = tk.Frame(self, bg=SURFACE)
+        btns.pack(fill='x', padx=20, pady=(2, 10))
+        Btn(btns, '应用', self.apply, primary=True, width=5).pack(side='left')
+        self.saved_hint = tk.Label(btns, text='', font=(F_UI, 9), fg=GREEN, bg=SURFACE)
+        self.saved_hint.pack(side='left', padx=(12, 0))
+
+        tk.Label(self, text='提示：红色 / 橙色预警的提示音在「音效设置」里单独开关（可自定义 WAV）；「去改预算 →」定位与页面圈选 / 横幅属于定位流程，不受这里影响。',
+                 font=(F_UI, 8), fg=DIM, bg=SURFACE, justify='left', wraplength=700,
+                 anchor='w').pack(anchor='w', padx=20, pady=(4, 0))
+
+    def on_show(self):
+        fx = sanitize_alert_fx(store.get('alert_fx'))
+        self.ring_var.set(bool(fx['red_ring']))
+        self.popup_var.set(bool(fx['red_popup']))
+        self.focus_var.set(bool(fx['red_focus']))
+        self.orange_popup_var.set(bool(fx['orange_popup']))
+        self.saved_hint.configure(text='')
+
+    def apply(self):
+        ok, msg = self.app.apply_alert_fx(bool(self.ring_var.get()), bool(self.popup_var.get()),
+                                          bool(self.focus_var.get()), bool(self.orange_popup_var.get()))
+        if ok:
+            self.on_show()
+        self.saved_hint.configure(text=('✓ ' + msg) if ok else ('⚠ ' + msg),
+                                  fg=(GREEN if ok else ACCENT_D))
+
+
+class SoundPage(tk.Frame):
+    """设置 → 音效设置：软件内按键点击音效、红色 / 橙色预警提示音（系统默认或自定义 WAV，可试听）。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        tk.Label(self, text='音效设置', font=(F_UI, 14, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(self, text='软件内按键点击音效，以及红色 / 橙色预警时的提示音（系统默认提示音或自定义 WAV 文件）',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE, justify='left',
+                 wraplength=700).pack(anchor='w', padx=20, pady=(0, 10))
+
+        b0 = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        b0.pack(fill='x', padx=20, pady=(0, 12))
+        i0 = tk.Frame(b0, bg=SURFACE)
+        i0.pack(fill='x', padx=16, pady=14)
+        self.click_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(i0, text='软件内按键点击音效（按钮点击时播放轻短「滴」声）', variable=self.click_var,
+                       font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE, activebackground=SURFACE,
+                       activeforeground=TEXT, selectcolor=SURFACE, highlightthickness=0, bd=0,
+                       anchor='w').pack(anchor='w')
+        tk.Label(i0, text='软件内各按钮点击时生效；不需要可取消勾选。',
+                 font=(F_UI, 8), fg=MUTED, bg=SURFACE).pack(anchor='w', pady=(4, 0))
+
+        self.red_var = tk.StringVar()
+        self.orange_var = tk.StringVar()
+        self.red_on = tk.BooleanVar(value=True)
+        self.orange_on = tk.BooleanVar(value=False)
+        self._fp = {}
+        for key, title, on_var, fp_var in (
+                ('red', '红色预警提示音', self.red_on, self.red_var),
+                ('orange', '橙色预警提示音', self.orange_on, self.orange_var)):
+            b = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+            b.pack(fill='x', padx=20, pady=(0, 12))
+            inn = tk.Frame(b, bg=SURFACE)
+            inn.pack(fill='x', padx=16, pady=14)
+            tk.Checkbutton(inn, text='启用' + title, variable=on_var, font=(F_UI, 10, 'bold'), fg=TEXT,
+                           bg=SURFACE, activebackground=SURFACE, activeforeground=TEXT, selectcolor=SURFACE,
+                           highlightthickness=0, bd=0, anchor='w').pack(anchor='w')
+            row = tk.Frame(inn, bg=SURFACE)
+            row.pack(fill='x', pady=(8, 0))
+            tk.Label(row, text='音效文件：', font=(F_UI, 10), fg=MUTED, bg=SURFACE).pack(side='left')
+            lbl = tk.Label(row, text='系统默认提示音', font=(F_UI, 9), fg=TEXT, bg=SURFACE, anchor='w')
+            lbl.pack(side='left')
+            btns = tk.Frame(inn, bg=SURFACE)
+            btns.pack(fill='x', pady=(8, 0))
+            _mini_btn(btns, '选择 WAV…', lambda k=key: self.pick_file(k)).pack(side='left')
+            _mini_btn(btns, '试听', lambda k=key: self.preview(k)).pack(side='left', padx=(8, 0))
+            _mini_btn(btns, '恢复默认', lambda k=key: self.reset_file(k)).pack(side='left', padx=(8, 0))
+            self._fp[key] = (fp_var, lbl)
+
+        btns = tk.Frame(self, bg=SURFACE)
+        btns.pack(fill='x', padx=20, pady=(2, 10))
+        Btn(btns, '应用', self.apply, primary=True, width=5).pack(side='left')
+        self.saved_hint = tk.Label(btns, text='', font=(F_UI, 9), fg=GREEN, bg=SURFACE)
+        self.saved_hint.pack(side='left', padx=(12, 0))
+
+        tk.Label(self, text='说明：自定义音效请选择本机 .wav 文件；「恢复默认」= 系统默认提示音。「试听」只播放当前选的音效，点「应用」才会保存生效。',
+                 font=(F_UI, 8), fg=DIM, bg=SURFACE, justify='left', wraplength=700,
+                 anchor='w').pack(anchor='w', padx=20, pady=(4, 0))
+
+    def _refresh_lbl(self, k):
+        fp_var, lbl = self._fp[k]
+        v = str(fp_var.get() or '').strip()
+        lbl.configure(text=(os.path.basename(v) + '　（' + v + '）') if v else '系统默认提示音')
+
+    def on_show(self):
+        cfg = sanitize_sound_cfg(store.get('sound_cfg'))
+        self.click_var.set(bool(cfg['click']))
+        self.red_on.set(bool(cfg['red_on']))
+        self.red_var.set(str(cfg.get('red_file') or ''))
+        self.orange_on.set(bool(cfg['orange_on']))
+        self.orange_var.set(str(cfg.get('orange_file') or ''))
+        for k in ('red', 'orange'):
+            self._refresh_lbl(k)
+        self.saved_hint.configure(text='')
+
+    def pick_file(self, k):
+        fp_var, lbl = self._fp[k]
+        p = filedialog.askopenfilename(title='选择 WAV 音效文件', parent=self.winfo_toplevel(),
+                                       filetypes=[('WAV 音频', '*.wav'), ('所有文件', '*.*')])
+        if p:
+            fp_var.set(p)
+            self._refresh_lbl(k)
+
+    def reset_file(self, k):
+        fp_var, lbl = self._fp[k]
+        fp_var.set('')
+        self._refresh_lbl(k)
+
+    def preview(self, k):
+        p = str(self._fp[k][0].get() or '').strip()
+        path = p if (p and os.path.isfile(p)) else ''
+        threading.Thread(target=_win_sound_play, args=(path, k), daemon=True).start()
+
+    def apply(self):
+        ok, msg = self.app.apply_sound_settings(bool(self.click_var.get()),
+                                                bool(self.red_on.get()), str(self.red_var.get() or '').strip(),
+                                                bool(self.orange_on.get()), str(self.orange_var.get() or '').strip())
+        if ok:
+            self.on_show()
+        self.saved_hint.configure(text=('✓ ' + msg) if ok else ('⚠ ' + msg),
+                                  fg=(GREEN if ok else ACCENT_D))
+
+
 class GeneralSettingsPage(tk.Frame):
     """设置 → 通用设置：重复提醒间隔、暂停全部预警、预览预警。"""
 
@@ -4591,6 +5630,152 @@ class UpdatePage(tk.Frame):
             self.app.open_url(info['zip_url'])
 
 
+class LiveRoomSettingsWindow(tk.Toplevel):
+    """直播间设置：绑定直播间网址（点开始监控时自动绑定/打开） + 勾选要刷新、采集的监控网页。"""
+
+    def __init__(self, parent, app, data):
+        super().__init__(parent)
+        self.app = app
+        self.data = dict(data or {})
+        self.key = str(self.data.get('key') or '')
+        self.title('直播间设置')
+        apply_icon(self)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.resizable(False, False)
+        self._vars = []          # [(url, BooleanVar)]
+        self._cand_urls = []
+        self._build()
+        self.update_idletasks()
+        w = 780
+        h = max(460, min(self.winfo_reqheight(), 760))
+        _center_popup(self, parent, w, h)
+        self.protocol('WM_DELETE_WINDOW', self.destroy)
+        self.bind('<Escape>', lambda e: self.destroy())
+
+    def _build(self):
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(fill='both', expand=True, padx=22, pady=(18, 10))
+        d = self.data
+        tk.Label(wrap, text='直播间设置 · %s' % (d.get('live') or d.get('name') or '未命名'),
+                 font=(F_UI, 13, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
+        tk.Label(wrap, text='绑定直播间网址：点「开始监控」时打开的网址；每次点「开始监控」都会把当次启动的网址自动绑定到这里（也可手动修改）。',
+                 font=(F_UI, 9), fg=MUTED, bg=BG, justify='left', wraplength=700).pack(anchor='w', pady=(3, 8))
+        b1 = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        b1.pack(fill='x', pady=(0, 12))
+        i1 = tk.Frame(b1, bg=SURFACE)
+        i1.pack(fill='x', padx=14, pady=12)
+        r1 = tk.Frame(i1, bg=SURFACE)
+        r1.pack(fill='x')
+        tk.Label(r1, text='直播间网址', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(side='left')
+        tk.Label(r1, text='（开始监控时自动绑定）', font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(side='left', padx=(6, 0))
+        r2 = tk.Frame(i1, bg=SURFACE)
+        r2.pack(fill='x', pady=(8, 0))
+        self.bind_var = tk.StringVar(value=str(d.get('bind_url') or ''))
+        tk.Entry(r2, textvariable=self.bind_var, font=(F_UI, 9), bg=SURFACE2, fg=TEXT,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE, highlightthickness=1,
+                 bd=0).pack(side='left', fill='x', expand=True, ipady=4)
+        _mini_btn(r2, '清空', self.clear_bind).pack(side='left', padx=(8, 0))
+        tk.Label(i1, text='留空 = 按原来的方式（上次监控页 / 按户ID 进入投放管理）。只接受 http(s) 网址。',
+                 font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(anchor='w', pady=(6, 0))
+
+        tk.Label(wrap, text='监控网页（勾选要刷新 / 采集的网页）', font=(F_UI, 11, 'bold'), fg=TEXT,
+                 bg=BG).pack(anchor='w', pady=(2, 2))
+        tk.Label(wrap, text='浏览器里打开的千川调控页会自动列在下面；插件只刷新、采集、改动已勾选的网页 —— 未勾选的网页不会再被 F5 刷新、'
+                            '不会自动切「今天 / 调控中」，也不会被圈选标记。全部勾选（或列表为空）= 不限制（默认刷新全部监控页）。',
+                 font=(F_UI, 8), fg=MUTED, bg=BG, justify='left', wraplength=700).pack(anchor='w', pady=(0, 6))
+        b2 = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        b2.pack(fill='both', expand=True)
+        self.list_box = tk.Frame(b2, bg=SURFACE)
+        self.list_box.pack(fill='both', expand=True, padx=12, pady=10)
+        self._fill_pages()
+
+        self.err_l = tk.Label(self, text='', font=(F_UI, 9), fg=ACCENT_D, bg=BG, anchor='w')
+        self.err_l.pack(fill='x', padx=22, pady=(0, 2))
+        brow = tk.Frame(self, bg=BG)
+        brow.pack(fill='x', padx=22, pady=(0, 16))
+        _mini_btn(brow, '取消', self.destroy).pack(side='right')
+        _mini_btn(brow, '保存设置', self.save, primary=True).pack(side='right', padx=(0, 10))
+
+    def clear_bind(self):
+        self.bind_var.set('')
+
+    def _fill_pages(self):
+        for w in self.list_box.winfo_children():
+            w.destroy()
+        self._vars = []
+        self._cand_urls = []
+        seen = set()
+        cur_keys = set(str(x) for x in (self.data.get('mon_urls') or []))
+        pages = [p for p in (self.data.get('pages') or [])
+                 if isinstance(p, dict) and (p.get('monitor') or p.get('cand'))
+                 and str(p.get('url') or '').startswith('http')]
+        if not pages:
+            tk.Label(self.list_box, text='当前没有检测到已打开的监控调控页（在浏览器打开千川「投放管理 → 调控」页面后，这里会自动列出）。',
+                     font=(F_UI, 9), fg=DIM, bg=SURFACE, justify='left', wraplength=650).pack(anchor='w')
+            return
+        for p in pages:
+            u = str(p.get('url') or '')
+            ku = page_url_key(u)
+            if ku in seen:
+                continue
+            seen.add(ku)
+            self._cand_urls.append(u)
+            var = tk.BooleanVar(value=(not cur_keys) or (ku in cur_keys))
+            self._vars.append((u, var))
+            row = tk.Frame(self.list_box, bg=SURFACE)
+            row.pack(fill='x', pady=3)
+            tk.Checkbutton(row, text='', variable=var, bg=SURFACE, activebackground=SURFACE,
+                           selectcolor=SURFACE, highlightthickness=0, bd=0).pack(side='left', anchor='n')
+            txt = tk.Frame(row, bg=SURFACE)
+            txt.pack(side='left', fill='x', expand=True)
+            tk.Label(txt, text='%s' % (str(p.get('title') or '千川页面')[:40]), font=(F_UI, 10, 'bold'),
+                     fg=TEXT, bg=SURFACE, anchor='w').pack(anchor='w')
+            tk.Label(txt, text=u[:180], font=(F_UI, 8), fg=MUTED, bg=SURFACE, anchor='w',
+                     justify='left', wraplength=600).pack(anchor='w')
+
+    def save(self):
+        b = str(self.bind_var.get() or '').strip()
+        if b and not (b.lower().startswith('http://') or b.lower().startswith('https://')):
+            self.err_l.configure(text='⚠ 直播间网址需以 http:// 或 https:// 开头（留空 = 不绑定）')
+            return
+        cand = self._cand_urls
+        if cand:
+            if all(v.get() for _u, v in self._vars):
+                mon_urls = []       # 全部勾选 = 不限制（刷新全部监控页）
+            elif not any(v.get() for _u, v in self._vars):
+                mon_urls = ['#none']   # 全部取消勾选 = 一个监控网页都不刷新 / 不采集 / 不改动
+            else:
+                mon_urls = [page_url_key(u) for u, v in self._vars if v.get()]
+        else:
+            mon_urls = None         # 无候选页面：保持原值
+        with lock:
+            mon = store['monitors'].get(self.key)
+            if not mon:
+                self.destroy()
+                return
+            mon['bind_url'] = b
+            if mon_urls is not None:
+                mon['mon_urls'] = mon_urls
+            _ml = len(mon.get('mon_urls') or [])
+        try:
+            save_snapshot()
+        except Exception:
+            pass
+        log('直播间设置已保存：%s · 绑定网址=%s · 勾选监控网页=%s'
+            % (self.data.get('live') or self.data.get('name') or self.key,
+               b[:70] or '（未绑定）', ('全部不刷新不采集（已取消全部勾选）' if (mon.get('mon_urls') or []) == ['#none'] else '%d 个（其他未勾选网页不刷新不采集）' % _ml) if _ml else '不限（刷新全部监控页）'))
+        try:
+            request_report()
+        except Exception:
+            pass
+        try:
+            self.app.refresh()
+        except Exception:
+            pass
+        self.destroy()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -4601,6 +5786,8 @@ class App(tk.Tk):
         self.minsize(1060, 780)
         self.configure(bg=BG)
         self.alert_win = None
+        self.orange_win = None
+        self._orange_key = ''
         self.settings_win = None
         store['cmd_seq'] = int(time.time() * 1000)   # 序号用毫秒时间戳起算，重启后扩展也不会漏指令
         load_snapshot()
@@ -4757,21 +5944,22 @@ class App(tk.Tk):
         # 统计卡片
         stats = tk.Frame(self, bg=BG)
         stats.pack(fill='x', padx=30, pady=(0, 12))
-        for i in range(5):
+        for i in range(6):
             stats.grid_columnconfigure(i, weight=1)
         self.stat_labels = {}
         self.stat_hints = {}
         for i, (key, name, hint) in enumerate([
-            ('rooms', '监控直播间', 'ONLINE / TOTAL'),
+            ('rooms', '监控直播间', '在线/总数'),
             ('plans', '发现计划', 'PLANS'),
             ('rows', '调控任务', 'TASKS'),
-            ('orange', '橙色预警', '按档位'),
-            ('red', '红色预警', '按档位'),
+            ('orange', '橙色预警', '预算/ROI'),
+            ('red', '红色预警', '预算/ROI'),
+            ('rebuild', '推荐重建', '流速↓'),
         ]):
             c = Card(stats, height=126, pad=14)
             c.grid(row=0, column=i, sticky='nsew', padx=(0 if i == 0 else 12, 0))
             b = c.body
-            hl = tk.Label(b, text='%s  ·  %s' % (name, hint), font=(F_UI, 8), fg=MUTED,
+            hl = tk.Label(b, text='%s · %s' % (name, hint), font=(F_UI, 8), fg=MUTED,
                           bg=SURFACE)
             hl.pack(anchor='w')
             self.stat_hints[key] = hl
@@ -4781,6 +5969,7 @@ class App(tk.Tk):
         self.stat_labels['orange'].configure(fg=ORANGE)
         self.stat_labels['red'].configure(fg=ACCENT)
         self.stat_labels['rooms'].configure(fg=GREEN)
+        self.stat_labels['rebuild'].configure(fg=FLOW_TAG_COLOR)
 
         # 预警规则卡片：规则设置全部归类到「⚙ 设置」窗口（预算规则 / ROI 规则 / 通用设置 / 版本与更新）
         cfg = Card(self, height=134, pad=12)
@@ -4793,7 +5982,7 @@ class App(tk.Tk):
         self.update_badge = tk.Label(row1, text='', font=(F_UI, 10, 'bold'), fg=ACCENT_D,
                                      bg=SURFACE, cursor='hand2')
         self.update_badge.bind('<Button-1>', lambda e: self.open_settings('update'))
-        self._rule_hint = tk.Label(row1, text='预算档位规则 / 调控支付ROI规则 / 通用设置 / 版本更新 都归类在「⚙ 设置」里',
+        self._rule_hint = tk.Label(row1, text='预算规则 / ROI规则 / 流速推荐 / 通用设置 / 版本更新 都归类在「⚙ 设置」里',
                                    font=(F_UI, 8), fg=DIM, bg=SURFACE)
         self._rule_hint.pack(side='left', padx=(12, 0))
         self.settings_btn = Btn(row1, '⚙ 设置', self.open_settings, primary=True, width=6)
@@ -4822,20 +6011,27 @@ class App(tk.Tk):
                                   fg=DIM, bg=SURFACE)
         self.list_hint.pack(side='right', padx=(0, 12))
         hairline(lb, LINE).pack(fill='x', pady=(0, 8))
-        cols = ('直播间', '任务', '预算', '消耗', '占比', 'ROI', '余额', '触发规则')
-        self.tree = ttk.Treeview(lb, columns=cols, show='headings', style='Q.Treeview',
+        cols = ('直播间', '任务', '预算', '消耗', '占比', 'ROI', '余额', '流速', '触发规则')
+        tw = tk.Frame(lb, bg=SURFACE)
+        tw.pack(fill='both', expand=True)
+        self.tree = ttk.Treeview(tw, columns=cols, show='headings', style='Q.Treeview',
                                  selectmode='browse')
-        for c, w, a in zip(cols, (120, 210, 88, 88, 70, 56, 92, 190),
-                           ('w', 'w', 'center', 'center', 'center', 'center', 'center', 'w')):
+        for c, w, a in zip(cols, (108, 196, 82, 82, 64, 50, 84, 70, 215),
+                           ('w', 'w', 'center', 'center', 'center', 'center', 'center', 'center', 'w')):
             self.tree.heading(c, text=c)
-            self.tree.column(c, width=w, minwidth=60 if c not in ('任务', '触发规则') else 110,
+            self.tree.column(c, width=w, minwidth=56 if c not in ('任务', '触发规则') else 110,
                              anchor=a, stretch=True)
-        self.tree.pack(fill='both', expand=True)
+        self.tree_sb = ttk.Scrollbar(tw, orient='vertical', command=self.tree.yview,
+                                     style='Q.Vertical.TScrollbar')
+        self.tree.configure(yscrollcommand=self.tree_sb.set)
+        self.tree_sb.pack(side='right', fill='y')
+        self.tree.pack(side='left', fill='both', expand=True)
         self.tree.bind('<Double-Button-1>', self.on_tree_double)
         self.tree_rows = {}
         self.tree.tag_configure('red', background='#FDECEC', foreground=ACCENT_D)
         self.tree.tag_configure('orange', background=ORANGE_BG, foreground=ORANGE_D)
         self.tree.tag_configure('near', background='#FAFBFC', foreground=MUTED)
+        self.tree.tag_configure('rebuild', background=FLOW_TAG_BG, foreground=FLOW_TAG_COLOR)
 
         # 底部
         hairline(self, LINE).pack(fill='x', padx=30)
@@ -5186,6 +6382,100 @@ class App(tk.Tk):
         self.refresh()
         return True, '已应用'
 
+    def apply_flow_change(self, note='流速规则已更新'):
+        """流速规则新建 / 编辑 / 删除 / 启停后：立即按当天样本重算全部直播间 → 刷新界面并保存。"""
+        with lock:
+            rules_now = [dict(x) for x in (store.get('flow_rules') or [])]
+            _now = time.time()
+            for _key, mon in store['monitors'].items():
+                try:
+                    apply_flow_rules_to_monitor(mon, _now, rules_now)
+                except Exception:
+                    pass
+            rebuild_aggregates()
+            _rb_n = len(store.get('rebuilds') or [])
+        try:
+            save_snapshot()
+        except Exception:
+            pass
+        log('%s · %d 条流速规则 · 当前推荐重建 %d 条' % (note, len(rules_now), _rb_n))
+        self.refresh()
+        self.refresh_settings_page('flow')
+
+    def save_flow_rule(self, rule):
+        with lock:
+            lst = [dict(x) for x in (store.get('flow_rules') or []) if isinstance(x, dict)]
+            found = False
+            for i, x in enumerate(lst):
+                if x.get('id') == rule.get('id'):
+                    lst[i] = dict(rule)
+                    found = True
+                    break
+            if not found:
+                lst.append(dict(rule))
+            store['flow_rules'] = lst
+        self.apply_flow_change('流速规则已保存：' + flow_rule_desc(rule))
+
+    def delete_flow_rule(self, rid):
+        with lock:
+            store['flow_rules'] = [x for x in (store.get('flow_rules') or [])
+                                   if not (isinstance(x, dict) and x.get('id') == rid)]
+        self.apply_flow_change('流速规则已删除')
+
+    def toggle_flow_rule(self, rid):
+        on = None
+        with lock:
+            for x in (store.get('flow_rules') or []):
+                if isinstance(x, dict) and x.get('id') == rid:
+                    x['enabled'] = not bool(x.get('enabled', True))
+                    on = x['enabled']
+                    break
+        self.apply_flow_change('流速规则已%s' % ('启用' if on else '停用'))
+
+    def apply_alert_fx(self, ring, red_popup, red_focus, orange_popup):
+        """设置 → 预警效果：保存开关并立即生效（关闭的提醒方式不再弹出；之后预警按新设置展示）。"""
+        new_cfg = sanitize_alert_fx({'red_ring': bool(ring), 'red_popup': bool(red_popup),
+                                     'red_focus': bool(red_focus), 'orange_popup': bool(orange_popup)})
+        with lock:
+            store['alert_fx'] = new_cfg
+        try:
+            save_snapshot()
+        except Exception:
+            pass
+        try:
+            self.close_alert_if_open()
+        except Exception:
+            pass
+        log('预警效果已应用 · 全屏红色提醒=%s · 红色软件弹窗=%s · 自动切浏览器=%s · 橙色弹窗=%s'
+            % (new_cfg['red_ring'], new_cfg['red_popup'], new_cfg['red_focus'], new_cfg['orange_popup']))
+        self.refresh()
+        self.refresh_settings_page('alertfx')
+        return True, '已应用'
+
+    def apply_sound_settings(self, click, red_on, red_file, orange_on, orange_file):
+        """设置 → 音效设置：校验并保存按键点击音效 / 红橙预警提示音。"""
+        for p, nm in ((red_file, '红色预警'), (orange_file, '橙色预警')):
+            if p and not os.path.isfile(p):
+                return False, '%s音效文件不存在（请重新选择或恢复默认）' % nm
+            if p and not str(p).lower().endswith('.wav'):
+                return False, '%s音效仅支持 WAV 文件' % nm
+        new_cfg = sanitize_sound_cfg({'click': bool(click), 'red_on': bool(red_on),
+                                      'red_file': str(red_file or '').strip(),
+                                      'orange_on': bool(orange_on),
+                                      'orange_file': str(orange_file or '').strip()})
+        with lock:
+            store['sound_cfg'] = new_cfg
+        try:
+            save_snapshot()
+        except Exception:
+            pass
+        log('音效设置已应用 · 按键点击音效=%s · 红色提示音=%s（%s） · 橙色提示音=%s（%s）'
+            % (new_cfg['click'], new_cfg['red_on'],
+               os.path.basename(new_cfg['red_file']) if new_cfg['red_file'] else '系统默认',
+               new_cfg['orange_on'],
+               os.path.basename(new_cfg['orange_file']) if new_cfg['orange_file'] else '系统默认'))
+        return True, '已应用'
+
     def set_auto_check_update(self, on):
         """设置 → 版本与更新：是否每次启动自动检测新版本。"""
         on = bool(on)
@@ -5224,6 +6514,22 @@ class App(tk.Tk):
                 w.refresh(key)
         except Exception:
             pass
+
+    def open_live_settings(self, key):
+        """卡片「设置」：直播间设置（绑定直播间网址 + 勾选要刷新 / 采集的监控网页）。"""
+        try:
+            with lock:
+                mon = store['monitors'].get(key)
+                if not mon:
+                    return
+                data = {'key': key, 'label': mon_display(mon),
+                        'live': live_label(mon), 'name': mon.get('name') or '',
+                        'bind_url': mon.get('bind_url') or '',
+                        'mon_urls': list(mon.get('mon_urls') or []),
+                        'pages': [dict(p) for p in (mon.get('pages') or []) if isinstance(p, dict)]}
+            LiveRoomSettingsWindow(self, self, data)
+        except Exception:
+            write_crash_log('open_live_settings:\n' + traceback.format_exc())
 
     def _startup_update_check(self):
         """启动后自动检测一次 GitHub 是否有新版本（后台线程，不阻塞界面；可在设置里关掉）。"""
@@ -5488,8 +6794,12 @@ class App(tk.Tk):
             '  也能查看并「恢复 / 彻底删除」已删除的账号，以及「⚠ 彻底删除全部存档」。\n'
             '· 顶部「🔍 一键识别」：扫描本机装了本扩展的 Chrome / Edge 个人资料，并请它们立刻扫描当前打开的\n'
             '  千川网页来区分直播间（一个个人资料 / 一个标签分组 = 一个直播间；没打开的个人资料先打开再扫）。\n\n'
+            '· 直播间设置（监控卡片右上角「设置」）：① 绑定直播间网址 —— 点「▶ 开始监控」时优先打开它，且每次点「开始监控」\n'
+            '  会把当次启动的网址自动绑定到这里（可手填 / 清空）；② 勾选监控网页 —— 浏览器里打开的千川调控页会列为候选，\n'
+            '  勾选后扩展只刷新、采集、改动已勾选的网页（未勾选的不再 F5、不自动切「今天 / 调控中」、不圈选）；\n'
+            '  全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
             '【⚙ 设置（所有规则设置归类在这里：主界面「预警规则」卡片 → 右侧「⚙ 设置」按钮）】\n'
-            '· 设置窗口左侧分 4 类：① 预算预警规则  ② 调控支付ROI规则  ③ 通用设置  ④ 版本与更新；\n'
+            '· 设置窗口左侧分 7 类：① 预算预警规则  ② 调控支付ROI规则  ③ 流速推荐重建  ④ 预警效果  ⑤ 音效设置  ⑥ 通用设置  ⑦ 版本与更新；\n'
             '  主界面「预警规则」卡片始终显示当前生效的全部规则摘要，改完立即生效。\n'
             '· 预算预警规则：每条规则可选「调控预算范围」：下限（大于 / 大于等于 / 不限制）～ 上限\n'
             '  （小于 / 小于等于 / 不限制），再选「监控方式」：按消耗占比（%）或按剩余预算（元），\n'
@@ -5511,6 +6821,19 @@ class App(tk.Tk):
             '  任一规则达红色 → 全屏红框＋顶部提醒条；否则达橙色 → 软件内橙色。未命中即不预警。\n'
             '  它和预算档位规则各自独立、互不影响；ROI 取自「投放管理 → 调控」表的「调控支付ROI」列\n'
             '  （没这一列 / 单元格为「—」的任务不判 ROI；上一轮没有该任务数据时不判「下降」规则）。\n'
+            '· 流速推荐重建（「设置 → 流速推荐重建」，多规则自定义 + 当天全天数据）：每轮采集把每条计划的（时间, 调控消耗）\n'
+            '  记入当天全天数据（换天清零，重启软件仍保留当天记录）；流速（元/分钟）=（本轮调控消耗 − 上一轮调控消耗）÷ 间隔分钟。\n'
+            '  每条规则可设：环比对比时间（最近 X 分钟流速 对比 之前 X 分钟流速）、已消耗金额前置条件（消耗 ≥ X 元才判，0=不限）、\n'
+            '  最低基准流速（前一段均速 < X 元/分钟不判，0=不限）；触发条件三选一：① 环比下降 ≥ X% ② 环比下降 ≥ X 元/分钟\n'
+            '  ③ 多轮每轮消耗金额过低（每 X 分钟为 1 轮，连续 N 轮每轮新增消耗 < Y 元）。\n'
+            '  命中任一启用规则 → 预警列表显示「建议重建」：未命中橙/红的为紫底「建议重建 · 环比15分↓68%」；\n'
+            '  同时命中橙/红的保持原底色，触发规则列以「建议重建·环比15分↓68% ｜ 原规则」开头；\n'
+            '  「流速」列显示最近 5 分钟平均流速，顶部「推荐重建」统计 +1，运行日志也会提示。仅软件内推荐，不弹红/橙预警。\n'
+            '· 预警效果（「设置 → 预警效果」）：红色预警可分别开关：全屏红色提醒（屏幕四周红晕，鼠标可穿透）、\n'
+            '  软件弹窗提醒（顶部提醒条 + 命中清单 + 去改预算）、自动切到命中任务的浏览器（置前 + 定位调控页 + 圈选）；\n'
+            '  橙色预警可开关「软件弹窗提醒」（顶部橙色提醒条；默认关闭，只在软件内列表橙底高亮）。软件内列表高亮始终保留。\n'
+            '· 音效设置（「设置 → 音效设置」）：① 软件内按键点击音效（按钮点击时轻短滴声，可关）；② 红色 / 橙色预警提示音\n'
+            '  （可分别开关）；音效可选「系统默认提示音」或自定义 .wav 文件（「选择 WAV…」/「试听」/「恢复默认」），点「应用」保存。\n'
             '· 通用设置（「设置 → 通用设置」）：重复提醒间隔（同一批红色任务一直没处理时，每隔多少分钟\n'
             '  重新提醒一次，最小 0.5 分钟；有新任务变红会立刻提醒）、暂停全部预警（只采集不提醒，\n'
             '  单个直播间的暂停仍在卡片上单独设置）、预览预警（弹一次示例红色全屏看效果）。\n'
@@ -5589,6 +6912,12 @@ class App(tk.Tk):
         del_l.bind('<Button-1>', lambda e, k=key: self.delete_account(k))
         del_l.bind('<Enter>', lambda e, w=del_l: w.configure(fg=ACCENT_D))
         del_l.bind('<Leave>', lambda e, w=del_l: w.configure(fg=DIM))
+        set_l = tk.Label(top, text='设置', font=(F_UI, 8), fg=DIM, bg=SURFACE,
+                         padx=4, pady=1, cursor='hand2')
+        set_l.pack(side='right')
+        set_l.bind('<Button-1>', lambda e, k=key: self.open_live_settings(k))
+        set_l.bind('<Enter>', lambda e, w=set_l: w.configure(fg=TEXT))
+        set_l.bind('<Leave>', lambda e, w=set_l: w.configure(fg=DIM))
         state = tk.Label(top, text='', font=(F_UI, 9), fg=MUTED, bg=SURFACE)
         state.pack(side='right', padx=(0, 8))
 
@@ -5954,6 +7283,8 @@ class App(tk.Tk):
             if opening:
                 return
             url = monitor_entry_url(mon)
+            if url and str(mon.get('bind_url') or '') != url:
+                mon['bind_url'] = url          # 点击「开始监控」：当次启动网址自动绑定为直播间网址
             label = mon_display(mon)
             ua = mon.get('ua') or ''
             bid = str(mon.get('browser_id') or '')
@@ -5973,6 +7304,10 @@ class App(tk.Tk):
             log('该账号浏览器当前不在线：按该账号自己的浏览器个人资料自动打开监控页…')
             threading.Thread(target=self._launch_browser_bg,
                              args=(key, url, ua, label, bid, hints, pdir), daemon=True).start()
+        try:
+            save_snapshot()
+        except Exception:
+            pass
         self.refresh()
 
     def _open_watchdog(self, key, url, ua, label, browser_id, hints, profile_dir, click_ts=0):
@@ -6345,6 +7680,7 @@ class App(tk.Tk):
                 rebuild_aggregates()
             rows, hits, orange = list(store['rows']), list(store['hits']), list(store['orange'])
             plans = list(store['plans'])
+            rebuilds = list(store.get('rebuilds') or [])
             orange_pct, red_pct = store['warn_orange'], store['warn_red']
             last, paused = store['last_ts'], store['paused']
             ndel = len(store.get('deleted') or [])
@@ -6405,51 +7741,88 @@ class App(tk.Tk):
         for i in self.tree.get_children():
             self.tree.delete(i)
         self.tree_rows = {}
+        # 「推荐重建」（流速明显下降）的行：排在橙/红行之后、灰底「接近」行之前；已在橙/红里的不重复插入（在那一行上标建议重建）
+        rebuild_rows, _rb_seen = [], set()
+        for rr in rebuilds:
+            _k2 = (rr.get('monitor') or '', rr.get('id') or rr.get('name') or '')
+            if _k2 in _rb_seen:
+                continue
+            _rb_seen.add(_k2)
+            rebuild_rows.append(rr)
+        _hot_keys = set((r.get('monitor') or '', r.get('id') or r.get('name') or '') for r in hits + orange)
+        show_reb = [r for r in rebuild_rows
+                    if (r.get('monitor') or '', r.get('id') or r.get('name') or '') not in _hot_keys]
         near_scored = []
         for _r in rows:
+            _k2 = (_r.get('monitor') or '', _r.get('id') or _r.get('name') or '')
+            if _k2 in _rb_seen:
+                continue
             _ok, _d = near_orange(_r, orange_pct, red_pct)
             if _ok:
                 near_scored.append((_d, -(_r.get('pct') or 0), _r))
         near_scored.sort(key=lambda x: (x[0], x[1]))
         near = [r for _d, _p, r in near_scored[:5]]
-        for r in hits + orange + near:
+        for r in hits + orange + show_reb + near:
             pct = r.get('pct')
             lvl = r.get('level') or ''
+            is_rb = bool(r.get('rebuild')) and not lvl
             row = dict(r)
             row['level'] = lvl
             room = r.get('live') or r.get('account') or '—'
             tag = row.get('rule_tag') or ''
-            if not lvl:
+            rb_txt = ''
+            if row.get('rebuild'):
+                _hits = [str(x) for x in (row.get('flow_hits') or []) if x]
+                rb_txt = '建议重建 · ' + ('；'.join(_hits[:2]) or '流速异常')
+            if rb_txt and lvl:
+                # 同时命中橙/红：保留橙/红底色，触发规则列最前面标「建议重建·XXX ｜ 原规则」
+                _short = '建议重建·' + (str((row.get('flow_hits') or ['流速异常'])[0]))
+                tag = ('%s ｜ %s' % (_short, tag)) if tag else _short
+            elif rb_txt:
+                tag = rb_txt
+            elif not lvl:
                 tag = ('接近 · ' + (row.get('rule_near_tag') or tag)) if tag else tag
             rv = row.get('roi')
             try:
                 roi_txt = ('%.2f' % float(rv)) if rv is not None else '—'
             except (TypeError, ValueError):
                 roi_txt = '—'
+            fl = row.get('flow')
+            try:
+                flow_txt = ('%.2f' % float(fl)) if fl is not None else '—'
+            except (TypeError, ValueError):
+                flow_txt = '—'
             iid = self.tree.insert('', 'end',
                                    values=(room, (ptype_prefix(row) + str(row['name'] or row['id'])),
                                            '%.2f' % row['budget'],
                                            '%.2f' % row['cost'],
                                            ('%.1f%%' % pct) if pct is not None else '—',
                                            roi_txt,
-                                           '%.2f' % row['balance'], tag or '—'),
-                                   tags=(lvl or 'near',))
+                                           '%.2f' % row['balance'],
+                                           flow_txt, tag or '—'),
+                                   tags=((lvl or ('rebuild' if is_rb else 'near')),))
             self.tree_rows[iid] = row
         if not rows:
             self.list_hint.configure(text='未读到任务 · 请保留「投放管理→调控」列表页',
                                      fg=ACCENT_D)
-        elif hits or orange:
-            self.list_hint.configure(
-                text='橙 %d 条（软件内） · 红 %d 条（全屏） · 双击行可跳转' % (len(orange), len(hits)),
-                fg=(ACCENT_D if hits else ORANGE_D))
+        elif hits or orange or show_reb:
+            _parts = []
+            if hits or orange:
+                _parts.append('橙 %d · 红 %d' % (len(orange), len(hits)))
+            if show_reb:
+                _parts.append('推荐重建 %d 条' % len(show_reb))
+            self.list_hint.configure(text=' · '.join(_parts) + ' · 双击行跳转',
+                                     fg=(ACCENT_D if hits else (ORANGE_D if orange else FLOW_TAG_COLOR)))
         elif near:
             self.list_hint.configure(text='暂无预警 · 灰底任务已接近橙色预警线', fg=DIM)
         else:
             self.list_hint.configure(text='全部直播间任务均未达到橙色预警线，预算充足', fg=DIM)
 
         online = fresh_n
-        self.stat_hints['orange'].configure(text='橙色预警  ·  预算 / ROI')
-        self.stat_hints['red'].configure(text='红色预警  ·  预算 / ROI')
+        self.stat_hints['orange'].configure(text='橙色预警 · 预算/ROI')
+        self.stat_hints['red'].configure(text='红色预警 · 预算/ROI')
+        self.stat_hints['rebuild'].configure(text='推荐重建 · 流速↓')
+        self.stat_labels['rebuild'].configure(text=str(len(rebuilds)))
         self.stat_labels['rooms'].configure(
             text=('%d/%d' % (online, len(mons))) if mons else '0',
             fg=(GREEN if mons and online == len(mons) else (AMBER if online else ACCENT)))
@@ -6479,16 +7852,51 @@ class App(tk.Tk):
             self.clock.configure(text='%s · %d秒前'
                                        % (datetime.fromtimestamp(last).strftime('%H:%M:%S'), int(age or 0)))
 
+        self._sync_orange_popup(orange)
         self._render_monitors(mons, now)
 
 
     def pop_alert(self, hits):
+        fx = alert_fx_now()
         if self.alert_win is not None:
             try:
                 self.alert_win.close()          # 用最新的红色命中清单重建预警窗
             except Exception:
                 self.alert_win = None
-        self.alert_win = AlertWindow(self, hits, store['warn_red'])
+        if fx.get('red_ring') or fx.get('red_popup'):
+            self.alert_win = AlertWindow(self, hits, store['warn_red'], level='red',
+                                         ring=bool(fx.get('red_ring')),
+                                         tip=bool(fx.get('red_popup')))
+        else:
+            self.alert_win = None
+        play_alert_sound('red')
+
+    def _sync_orange_popup(self, orange):
+        """橙色预警软件弹窗提醒（「设置 → 预警效果」可开关）：有橙色命中时弹顶部橙色提醒条，清空后自动关闭。"""
+        try:
+            fx = alert_fx_now()
+            on = bool(fx.get('orange_popup')) and not store.get('paused')
+            if (not on) or (not orange):
+                if self.orange_win is not None:
+                    try:
+                        self.orange_win.close()
+                    except Exception:
+                        pass
+                    self.orange_win = None
+                self._orange_key = ''
+                return
+            key = '|'.join(sorted(str(r.get('id') or r.get('name') or '') for r in orange))
+            if self.orange_win is None or getattr(self.orange_win, '_closed', True):
+                self.orange_win = AlertWindow(self, orange, store['warn_orange'], level='orange',
+                                              ring=False, tip=True)
+                self._orange_key = key
+                play_alert_sound('orange')
+            elif key != getattr(self, '_orange_key', ''):
+                self._orange_key = key
+                self.orange_win.update_hits(orange)
+                play_alert_sound('orange')
+        except Exception:
+            write_crash_log('_sync_orange_popup:\n' + traceback.format_exc())
 
     def close_alert_if_open(self):
         if self.alert_win is not None:

@@ -5,6 +5,7 @@ const HOST = 'qianchuan.jinritemai.com';
 const EXT_VER = (() => { try { return chrome.runtime.getManifest().version || ''; } catch (_) { return ''; } })();   // 本扩展版本号（随每次上报带给软件，用于核对各浏览器是否已更新）
 const HELLO_URL = 'http://127.0.0.1:8765/hello';
 const ROUND_URL = 'http://127.0.0.1:8765/round';   // 每轮刷新/采集开始前的心跳：软件据此判断浏览器是否已关闭、本轮是否真的在刷新
+const MONCFG_URL = 'http://127.0.0.1:8765/moncfg';  // 直播间设置：各账号勾选的监控网页（每轮采集前读取；空 = 不限制，刷新全部监控页）
 
 let myBrowserId = '';          // 本浏览器实例的固定 ID（多开浏览器时各直播间互不串台）
 let lastSeq = 0;
@@ -75,6 +76,30 @@ function postHello() {
 postHello();
 
 /* 软件里单独「暂停监控」后：该浏览器停止采集上报（保存在 chrome.storage.local，重启浏览器仍有效） */
+// 页面 URL 比对键：域名+路径+|aavid|adId（忽略日期等其它参数；软件端 page_url_key 同算法）
+function pageUrlKey(u) {
+  try {
+    const x = new URL(String(u || ''));
+    const a = x.searchParams.get('aavid') || '';
+    const d = x.searchParams.get('adId') || '';
+    let path = x.pathname.replace(/\/+$/, '');
+    if (!path) path = '/';
+    return x.host.toLowerCase() + path + '|' + a + '|' + d;
+  } catch (_) {
+    return String(u || '').slice(0, 300);
+  }
+}
+
+// 读取软件端「直播间设置」：{ acct: [URL键, ...] }（acct = a:<户ID> / g:<分组名>；空/缺 = 不限制）
+async function getMonCfg(bid) {
+  try {
+    const r = await withTimeout(fetch(MONCFG_URL + '?bid=' + encodeURIComponent(bid), { cache: 'no-store' }), 5000, 'moncfg');
+    if (!r || !r.ok) return {};
+    const j = await r.json();
+    return (j && j.accts) || {};
+  } catch (_) { return {}; }
+}
+
 function getPausedMap() {
   return new Promise(resolve => {
     try { chrome.storage.local.get(['qcPaused'], r => resolve((r && r.qcPaused) || {})); }
@@ -324,12 +349,30 @@ async function collectAllInner(opts) {
   // 详情页判定更稳：当前子标签是「调控」(tkActive) 或表头带「任务名称/计划名称」(hasName，素材表没有) 才算
   const isMon = (t, pr) => !!(pr && pr.hasTable && (!pr.detail || pr.tkActive || pr.hasName) && !/\/brand_bid\//.test(t.url || ''));
 
-  // 定时轮次（每 5 分钟一次）：先把每个监控页 F5 刷新，等新页面渲染好再重新探测、采集
+  // 各标签分组名提前取好：判断「勾选监控网页」时要按账号键（g:<分组名> / a:<户ID>）在 /moncfg 里查
+  let gtitleMap = {};
+  try { gtitleMap = await fetchGroupTitleMap(qc); } catch (_) {}
+
+  // 直播间设置「勾选监控网页」：该账号勾选列表为空 = 不限制（刷新全部监控页）；否则只处理勾选的网页
+  let mcfg = {};
+  try { mcfg = await getMonCfg(bid); } catch (_) {}
+  const tickedOf = (x) => {
+    try {
+      const gt = (x.t && x.t.groupId != null && x.t.groupId >= 0) ? (gtitleMap[x.t.groupId] || '') : '';
+      const ac = tabAcctOf(x.t, x.pr || {}, gt).key;
+      const ks = (mcfg && Array.isArray(mcfg[ac])) ? mcfg[ac] : null;
+      if (!ks || !ks.length) return true;
+      return ks.includes(pageUrlKey(x.t.url));
+    } catch (_) { return true; }
+  };
+
+  // 定时轮次（每 5 分钟一次）：先把每个「已勾选的监控页」F5 刷新，等新页面渲染好再重新探测、采集
+  // （未勾选的网页：不刷新、不采集、不改动，只在下面做一次只读探测，上报为候选监控页供勾选）
   if (opts && opts.refresh) {
     if (refreshingRound) return;
     refreshingRound = true;
     try {
-      const mon0 = infos.filter(x => isMon(x.t, x.pr));
+      const mon0 = infos.filter(x => isMon(x.t, x.pr) && tickedOf(x));
       if (mon0.length) {
         suppressAutoUntil = Date.now() + 75000;   // 本轮刷新引起的加载完成，不再触发额外采集
         try { await refreshMonitorTabs(mon0); } catch (_) {}
@@ -341,8 +384,6 @@ async function collectAllInner(opts) {
   }
 
   // 按「户ID + 标签分组」拆开：同一 Chrome 个人资料里每个标签分组各自一条监控
-  let gtitleMap = {};
-  try { gtitleMap = await fetchGroupTitleMap(qc); } catch (_) {}
   const groups = buildAcctGroups(infos, isMon, gtitleMap);
   try { await fillGroupTitles(groups); } catch (_) {}
 
@@ -358,14 +399,16 @@ async function collectAllInner(opts) {
 
   for (const g of groups) {
     if (mp && mp[bid + '|' + g.acct]) continue;   // 该账号单独暂停了监控
-    try { await reportAcctGroup(bid, g, opts, isMon); } catch (_) {}
+    try { await reportAcctGroup(bid, g, opts, isMon, tickedOf); } catch (_) {}
   }
 }
 
 // 上报一个账号（同一浏览器里的一个标签分组 / 一个千川户）本轮的数据
-async function reportAcctGroup(bid, g, opts, isMon) {
+async function reportAcctGroup(bid, g, opts, isMon, tickedOf) {
   const gTabs = g.tabs;
-  const monitors = gTabs.filter(x => isMon(x.t, x.pr));
+  // 已勾选 / 未单独勾选限制（tickedOf 缺省=true）的监控页才采集；未勾选的监控页只读探测、作为候选页上报
+  const okMon = (x) => isMon(x.t, x.pr) && (!tickedOf || tickedOf(x));
+  const monitors = gTabs.filter(okMon);
   monitors.sort((a, b) => monitorRank(b.t, b.pr) - monitorRank(a.t, a.pr));
   const primaryId = monitors.length ? monitors[0].t.id : null;   // 每个账号各有一张主监控页：每次自动切今天+刷新
   const pages = [];
@@ -427,9 +470,11 @@ async function reportAcctGroup(bid, g, opts, isMon) {
   }
   const hasAcc = !!(account.aavid || account.name || account.balance != null || account.daily || account.mode);
   for (const x of gTabs) {
-    const isMonitor = isMon(x.t, x.pr);
+    const isMonRaw = isMon(x.t, x.pr);
+    const isMonitor = isMonRaw && (!tickedOf || tickedOf(x));   // 未勾选的监控页：cand=true 但不采集/不自动切日期筛选
     const base = {
       tabId: x.t.id, url: x.t.url, title: x.t.title,
+      cand: isMonRaw,
       monitor: isMonitor, detail: !!(x.pr && x.pr.detail),
       hasTable: !!(x.pr && x.pr.hasTable), hasName: !!(x.pr && x.pr.hasName),
       tkActive: !!(x.pr && x.pr.tkActive),
