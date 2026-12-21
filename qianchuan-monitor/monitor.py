@@ -1,0 +1,6117 @@
+# -*- coding: utf-8 -*-
+"""
+千川调控预算监控软件  (本机运行，零第三方依赖)
+数据由同目录 extension/ 下的 Chrome 扩展每 5 分钟推送一次（每轮先把监控页 F5 刷新再读取）。
+预警规则（按「追投消耗 / 调控预算」占比）：
+  · ≥ 50% → 橙色预警，仅在软件内高亮提示；
+  · ≥ 70% → 红色预警，全屏红色光晕提醒并自动把浏览器切到调控页。
+"""
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+try:
+    import ctypes
+    import ctypes.wintypes as wt
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+PORT = 8765
+DEFAULT_ORANGE_PCT = 50.0   # 未命中任何档位规则时的默认占比：消耗占预算 ≥ 50% 橙色预警（仅软件内）
+DEFAULT_RED_PCT = 70.0      # 未命中任何档位规则时的默认占比：消耗占预算 ≥ 70% 红色预警（全屏提醒）
+# 默认档位规则的兼容常量（旧快照 / 旧版扩展兜底用；实际规则以 store['rules'] 为准）
+TIER_SMALL_BUDGET = 200.0       # 预算 < 200 元：按占比，≥40% 橙 / ≥50% 红
+TIER_SMALL_ORANGE_PCT = 40.0
+TIER_SMALL_RED_PCT = 50.0
+TIER_MID_BUDGET = 1000.0        # 预算 > 1000 元：按剩余预算，<500 橙 / <300 红
+TIER_MID_ORANGE_LEFT = 500.0
+TIER_MID_RED_LEFT = 300.0
+TIER_HIGH_BUDGET = 2000.0       # 预算 > 2000 元：按剩余预算，<800 橙 / <500 红
+TIER_HIGH_ORANGE_LEFT = 800.0
+TIER_HIGH_RED_LEFT = 500.0
+DEFAULT_DEDUP_MIN = 5
+DEFAULT_ROI_ORANGE = 1.5   # 调控支付ROI ≤ 该值 → 橙色预警（仅软件内），独立于预算档位规则
+DEFAULT_ROI_RED = 1.0      # 调控支付ROI ≤ 该值 → 红色预警（全屏），独立于预算档位规则
+STALE_SECONDS = 360  # 旧版扩展兜底：超过 6 分钟没收到上报视为掉线
+# 新版扩展（1.9.8+）每轮开始 F5 刷新前会先发一个「本轮开始」心跳：
+# 到点后 ROUND_START_SLACK 秒还没收到本轮开始心跳 → 视为浏览器已关闭 / 扩展未运行；
+# 收到本轮开始心跳后最多再等 ROUND_GRACE_SECONDS 秒的新上报（F5 刷新 + 页面加载耗时）。
+ROUND_START_SLACK = 20
+ROUND_GRACE_SECONDS = 75
+MIN_VER_STRICT_FRESH = (1, 9, 8)   # 从该版本起按「每轮必须反馈新数据」判定在线，不再沿用旧数据
+QIANCHUAN_HOME = 'https://qianchuan.jinritemai.com/'
+MONITOR_TTL = 7200   # 超过 2 小时没上报的直播间监控从列表清理
+SCAN_PERIOD_MIN = 5  # 扩展每 5 分钟采集一次（每轮先 F5 刷新监控页再读取）
+
+# ── 设计令牌（白色主色调） ────────────────────────────────
+BG       = '#F6F7F9'   # 窗口底：极浅灰白
+SURFACE  = '#FFFFFF'   # 卡片：纯白
+SURFACE2 = '#F1F3F6'   # 内嵌 / 输入框 / 按钮
+LINE     = '#E5E9EF'   # 细分隔线
+TEXT     = '#1B2430'   # 主文字
+MUTED    = '#6B7787'   # 次文字
+DIM      = '#9AA5B1'   # 弱文字
+ACCENT   = '#E5484D'   # 强调红
+ACCENT_D = '#C62B31'   # 深红
+GREEN    = '#2E9E6B'
+AMBER    = '#C08A20'
+ORANGE   = '#DF6E0D'   # 橙色预警主色
+ORANGE_D = '#A94B00'   # 橙色预警深文字
+ORANGE_BG = '#FFF1E0'  # 橙色预警行底
+# 预警：全屏红色边框闪烁，中间保持白色
+ALERT_BORDER  = '#E5484D'
+ALERT_BORDER2 = '#FF7A7E'
+ALERT_BG      = '#FFFFFF'
+ALERT_LINE    = '#E5E9EF'
+ALERT_SOFT    = '#8A94A2'
+
+F_UI  = 'Microsoft YaHei'
+F_NUM = 'Segoe UI'
+
+store = {
+    'last_ts': 0,          # 所有直播间中最近一次上报时间
+    'monitors': {},        # 每个浏览器 / 直播间 独立监控：key -> {...}
+    'rows': [],            # 所有直播间的调控任务合集
+    'hits': [],            # 红色预警任务（消耗占比 ≥ 红色阈值）
+    'orange': [],          # 橙色预警任务（橙色阈值 ≤ 占比 < 红色阈值）
+    'plans': [],           # 所有直播间发现计划（按 id 去重）
+    'tab_count': 0,
+    'page_errors': [],
+    'warn_orange': DEFAULT_ORANGE_PCT,
+    'warn_red': DEFAULT_RED_PCT,
+    # 自定义预算档位规则：[{id, min, min_inc, max, max_inc, mode('pct'|'remain'), orange, red}]
+    # min/max 为 None 表示不限；多条规则同时匹配时优先「范围更窄」的那条
+    'rules': [],
+    # 调控支付ROI 预警规则（独立于预算档位规则）：
+    # [{id, enabled, min_cost, kind('value'|'drop'), orange, red}]
+    #  · min_cost：消耗前提（调控消耗 > min_cost 才判该规则，0 = 不限制）
+    #  · kind='value'：调控支付ROI ≤ 阈值 → 预警（red ≤ orange）
+    #  · kind='drop' ：调控支付ROI 比上一轮下降 ≥ 阈值% → 预警（0 < orange < red）
+    'roi_rules': [],
+    'dedup_min': DEFAULT_DEDUP_MIN,
+    'paused': False,
+    'commands': [],
+    'cmd_seq': 0,
+    'last_focus': '',
+    'acks': {},          # seq -> 扩展回报的定位结果
+    'ext_reload_seq': {},  # browser_id -> 最近一次「自动更新扩展」下发的重载指令 seq
+    'last_auto_warn': 0,  # 自动切换未确认提示的最近一次时间
+    'deleted': [],       # 已删除的账号记录（忽略其上报；可在「＋ 添加账号」里恢复）
+}
+lock = threading.Lock()
+ui_queue = queue.Queue()
+if getattr(sys, 'frozen', False):
+    # 打包成 exe 后：数据文件放 exe 同级目录，随包资源在 _MEIPASS 临时目录
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    RES_DIR = getattr(sys, '_MEIPASS', BASE_DIR)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    RES_DIR = BASE_DIR
+SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
+EXT_DIR = os.path.join(BASE_DIR, 'extension')
+EXPECTED_EXT_VER = '1.10.4'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+
+
+def ext_expected_version():
+    """软件配套的扩展版本号：优先读同目录 extension/manifest.json（与扩展同步升级）。"""
+    try:
+        with open(os.path.join(EXT_DIR, 'manifest.json'), 'r', encoding='utf-8') as f:
+            v = str(json.load(f).get('version') or '').strip()
+        if v:
+            return v
+    except Exception:
+        pass
+    return EXPECTED_EXT_VER
+
+
+def apply_icon(win):
+    try:
+        p = os.path.join(RES_DIR, 'app.ico')
+        if os.path.exists(p):
+            win.iconbitmap(p)
+    except Exception:
+        pass
+
+
+def log(msg):
+    ui_queue.put(('log', '[%s] %s' % (datetime.now().strftime('%H:%M:%S'), msg)))
+
+
+def write_crash_log(text):
+    """把异常写到同目录 monitor_error.log，便于事后排查（窗口被关/闪退时尤其有用）。"""
+    try:
+        path = os.path.join(BASE_DIR, 'monitor_error.log')
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write('[%s]\n%s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), text))
+    except Exception:
+        pass
+
+
+def new_monitor(key, ts=0):
+    """单个浏览器 / 直播间 的独立监控状态。"""
+    return {
+        'key': key,
+        'browser_id': '',
+        'acct': '',            # 浏览器内的账号分组键：a:<户ID> / g:<标签分组> / 空（旧版整浏览器一个账号）
+        'group_title': '',     # 该账号所在标签分组名（扩展有 tabGroups 权限时上报）
+        'aavid': '',
+        'name': '',            # 千川户名
+        'balance': None,
+        'daily': '',
+        'mode': '',
+        'lives': [],           # [{name, status, roomId}]（本轮检测到的直播间；未检测到就清空）
+        'ident_name': '',      # 直播间展示名（仅作账号标识；离线清空数据后标题仍用这个名字）
+        'round_ts': 0,         # 本轮开始 F5 刷新 / 采集的时间（扩展每轮开始时上报的心跳）
+        'rows': [],
+        'hits': [],            # 红色
+        'orange': [],          # 橙色
+        'plans': [],
+        'tab_count': 0,
+        'page_errors': [],
+        'pages': [],
+        'last_ts': ts,
+        'last_auto_note': '',
+        'last_empty_note': '',
+        'last_account_note': '',
+        'last_orange_key': '',
+        'last_alert_at': 0,
+        'last_alert_key': '',
+        'hl_key': '',          # 最近一次下发到页面的红色名单（用于解除时清高亮 / 名单变化时同步）
+        'monitor_url': '',     # 最近一次监控页（投放管理→调控）的地址，供「开始监控」自动打开
+        'monitor_title': '',
+        'ua': '',              # 浏览器 UA（用于判断该启动 Chrome 还是 Edge）
+        'profile_dir': '',     # 该账号所在的 Chrome 个人资料目录（如 Profile 3）；开始监控时用对应身份打开
+        'profile_name': '',    # 该个人资料的显示名（如 双星趣动）
+        'added_ts': ts,        # 首次添加（发现）并保存该账号的时间
+        'open_ts': 0,          # 最近一次点「开始监控」的时间（等待页面打开）
+        'alert_paused': False, # 单独暂停该直播间的预警（仍继续监控、采集）
+        'mon_paused': False,   # 单独暂停该直播间的监控（扩展停止采集上报）
+        'plan_types': None,  # 该账号的 控成本计划 / 放量计划 条数（扩展未提供时为 None）
+        'ext_ver': '',       # 该浏览器里正在运行的扩展版本（扩展 1.9.8+ 上报，旧版为空）
+        'ext_ver_ts': 0,     # 最近一次收到该版本号上报的时间
+    }
+
+
+def _ident_name(m):
+    return (str(m.get('ident_name') or '').strip()
+            or str(m.get('name') or '').strip())
+
+
+def live_label(m):
+    """直播间展示名：优先本轮在投直播间名，离线/未检测到时退回账号标识名，其次千川户名。"""
+    names = [str(lv.get('name') or '').strip() for lv in (m.get('lives') or [])]
+    names = [n for n in names if n]
+    if names:
+        return '、'.join(names)
+    return _ident_name(m)
+
+
+def mon_display(m):
+    """卡片标题用的短名：最多 2 个直播间，其余 +N。"""
+    names = [str(lv.get('name') or '').strip() for lv in (m.get('lives') or [])]
+    names = [n for n in names if n]
+    if not names:
+        return _ident_name(m) or '未识别直播间'
+    s = '、'.join(names[:2])
+    if len(names) > 2:
+        s += ' +%d' % (len(names) - 2)
+    return s
+
+
+def pick_single_live(lives):
+    """一个浏览器只对应一个直播间：只保留一条（优先带「直播中」状态的，其次第一条），
+    避免旧扩展或旧快照把两个直播间名拼在一起显示。"""
+    out = []
+    for lv in (lives or []):
+        if not isinstance(lv, dict):
+            continue
+        nm = str(lv.get('name') or '').strip()
+        if not nm:
+            continue
+        out.append({'name': nm[:40], 'status': str(lv.get('status') or '')[:12],
+                    'roomId': str(lv.get('roomId') or '')})
+    if not out:
+        return []
+    for lv in out:
+        if ('直播中' in lv['status']) or ('正在直播' in lv['status']):
+            return [lv]
+    return [out[0]]
+
+
+def rebuild_aggregates():
+    """把各直播间监控合并成总表/总预警（调用方需已持 lock）。"""
+    rows, hits, orange, plans = [], [], [], []
+    plans_seen = set()
+    tab_count = 0
+    last_ts = 0
+    for key, m in store['monitors'].items():
+        live = live_label(m)
+        acct = str(m.get('name') or '')
+        bid = str(m.get('browser_id') or '')
+        for r in m.get('rows') or []:
+            r['monitor'] = key
+            r['account'] = acct
+            r['live'] = live
+            r['browser_id'] = bid
+        # 暂停监控的直播间：任务行也不计入总表（恢复监控后重新采集再显示）
+        if not m.get('mon_paused'):
+            rows.extend(m.get('rows') or [])
+        # 单个直播间暂停预警 / 暂停监控时：该间的红色、橙色命中不计入总预警（其他直播间不受影响）
+        if not (m.get('alert_paused') or m.get('mon_paused')):
+            hits.extend(m.get('hits') or [])
+            orange.extend(m.get('orange') or [])
+        tab_count += int(m.get('tab_count') or 0)
+        last_ts = max(last_ts, float(m.get('last_ts') or 0))
+        for pl in m.get('plans') or []:
+            pid = (pl or {}).get('id') if isinstance(pl, dict) else None
+            k = (key, pid) if pid else None
+            if k is None or k not in plans_seen:
+                if k is not None:
+                    plans_seen.add(k)
+                plans.append(pl)
+    hits.sort(key=lambda x: -(x.get('pct') or 0.0))
+    orange.sort(key=lambda x: -(x.get('pct') or 0.0))
+    store['rows'] = rows
+    store['hits'] = hits
+    store['orange'] = orange
+    store['plans'] = plans
+    store['tab_count'] = tab_count
+    store['last_ts'] = last_ts
+
+
+def load_snapshot():
+    """启动时先载入上次各直播间的户信息 / 直播间，打开窗口即可看到（不等扩展上报）。"""
+    loaded_rules = False
+    with lock:
+        store['rules'] = []
+        store['warn_orange'] = DEFAULT_ORANGE_PCT
+        store['warn_red'] = DEFAULT_RED_PCT
+    try:
+        with open(SNAP_PATH, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        with lock:
+            if isinstance(data.get('monitors'), list):
+                for item in data['monitors']:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get('key') or '').strip()
+                    if not key:
+                        continue
+                    m = new_monitor(key, float(item.get('ts') or data.get('ts') or 0))
+                    for fld in ('browser_id', 'acct', 'group_title', 'aavid', 'name', 'daily', 'mode',
+                                'monitor_url', 'monitor_title', 'ua',
+                                'profile_dir', 'profile_name', 'ext_ver', 'ident_name'):
+                        m[fld] = str(item.get(fld) or '')
+                    try:
+                        m['ext_ver_ts'] = float(item.get('ext_ver_ts') or 0)
+                    except (TypeError, ValueError):
+                        m['ext_ver_ts'] = 0
+                    m['balance'] = item.get('balance')
+                    try:
+                        m['added_ts'] = float(item.get('added_ts') or item.get('ts') or 0)
+                    except (TypeError, ValueError):
+                        m['added_ts'] = m.get('last_ts') or 0
+                    m['open_ts'] = 0
+                    m['alert_paused'] = bool(item.get('alert_paused'))
+                    m['mon_paused'] = bool(item.get('mon_paused'))
+                    pt = item.get('plan_types')
+                    m['plan_types'] = ({'cost': int(pt.get('cost') or 0),
+                                        'volume': int(pt.get('volume') or 0)}
+                                       if isinstance(pt, dict) else None)
+                    lvs = item.get('lives')
+                    if isinstance(lvs, list):
+                        m['lives'] = pick_single_live(lvs)
+                    if not m.get('ident_name') and m.get('lives'):
+                        m['ident_name'] = m['lives'][0].get('name') or ''
+                    _rpm = item.get('roi_prev_map')
+                    if isinstance(_rpm, dict):
+                        try:
+                            m['roi_prev_map'] = {str(k): float(v) for k, v in _rpm.items()
+                                                 if isinstance(v, (int, float))}
+                        except (TypeError, ValueError):
+                            m['roi_prev_map'] = {}
+                    store['monitors'][key] = m
+            elif isinstance(data.get('account'), dict) and data.get('account'):
+                # 兼容旧版单直播间快照
+                acc = data['account']
+                key = 'a:' + (str(acc.get('aavid') or '') or 'legacy')
+                m = new_monitor(key, float(data.get('ts') or 0))
+                for fld in ('aavid', 'name', 'daily', 'mode'):
+                    m[fld] = str(acc.get(fld) or '')
+                m['balance'] = acc.get('balance')
+                lvs = data.get('lives')
+                if isinstance(lvs, list):
+                    m['lives'] = pick_single_live(lvs)
+                store['monitors'][key] = m
+            # 记住上次用过的阈值 / 重复间隔，避免重启后悄悄回到默认值
+            cfg = data.get('config') if isinstance(data.get('config'), dict) else {}
+            try:
+                o = float(cfg.get('warn_orange'))
+                r = float(cfg.get('warn_red'))
+                if 0 < o < r <= 100:
+                    store['warn_orange'] = o
+                    store['warn_red'] = r
+            except (TypeError, ValueError):
+                pass
+            try:
+                dd = float(cfg.get('dedup_min'))
+                if dd >= 0.5:
+                    store['dedup_min'] = dd
+            except (TypeError, ValueError):
+                pass
+            # 调控支付ROI 预警规则（独立于预算档位规则）
+            store['roi_rules'] = sanitize_roi_rules(cfg.get('roi_rules'))
+            if not store['roi_rules'] and cfg.get('roi_warn_enabled'):
+                # 兼容上一版单一阈值配置：转成一条「调控支付ROI ≤ 阈值」规则
+                try:
+                    _o = float(cfg.get('roi_warn_orange'))
+                    _r = float(cfg.get('roi_warn_red'))
+                    if 0 < _r <= _o:
+                        store['roi_rules'] = sanitize_roi_rules([
+                            {'id': 'roi-legacy', 'enabled': True, 'min_cost': 0,
+                             'kind': 'value', 'orange': _o, 'red': _r}])
+                except (TypeError, ValueError):
+                    pass
+            if 'rules' in cfg:
+                rs = sanitize_rules(cfg.get('rules'))
+                try:
+                    rules_ver = int(cfg.get('rules_version') or 1)
+                except (TypeError, ValueError):
+                    rules_ver = 1
+                if rules_ver < 2:
+                    # 旧版快照：默认规则（未命中时按占比阈值）还没存进列表，迁移成可编辑的兜底规则
+                    rs = [x for x in rs if x.get('id') != BASE_RULE_ID]
+                    rs.append(new_base_rule(store['warn_orange'], store['warn_red']))
+                store['rules'] = rs
+                loaded_rules = True
+            else:
+                # 旧版快照完全没有 rules：用当前阈值的默认档位
+                store['rules'] = default_rules()
+                loaded_rules = True
+            sync_warn_from_base()
+            dl = data.get('deleted')
+            if isinstance(dl, list):
+                store['deleted'] = [dict(d) for d in dl if isinstance(d, dict)][-100:]
+            rebuild_aggregates()
+    except Exception:
+        pass
+    if not loaded_rules:
+        with lock:
+            store['rules'] = default_rules()
+            sync_warn_from_base()
+
+
+def save_snapshot():
+    try:
+        with lock:
+            items = []
+            for key, m in store['monitors'].items():
+                items.append({
+                    'key': key,
+                    'browser_id': m.get('browser_id') or '',
+                    'acct': m.get('acct') or '',
+                    'group_title': m.get('group_title') or '',
+                    'aavid': m.get('aavid') or '',
+                    'name': m.get('name') or '',
+                    'balance': m.get('balance'),
+                    'daily': m.get('daily') or '',
+                    'mode': m.get('mode') or '',
+                    'lives': m.get('lives') or [],
+                    'ident_name': m.get('ident_name') or '',
+                    'monitor_url': m.get('monitor_url') or '',
+                    'monitor_title': m.get('monitor_title') or '',
+                    'ua': m.get('ua') or '',
+                    'profile_dir': m.get('profile_dir') or '',
+                    'profile_name': m.get('profile_name') or '',
+                    'alert_paused': bool(m.get('alert_paused')),
+                    'mon_paused': bool(m.get('mon_paused')),
+                    'plan_types': (dict(m.get('plan_types')) if isinstance(m.get('plan_types'), dict) else None),
+                    'ext_ver': m.get('ext_ver') or '',
+                    'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                    'added_ts': m.get('added_ts') or m.get('last_ts') or 0,
+                    'ts': m.get('last_ts') or 0,
+                    'roi_prev_map': ({str(k): v for k, v in (m.get('roi_prev_map') or {}).items()
+                                      if isinstance(v, (int, float))}
+                                     if isinstance(m.get('roi_prev_map'), dict) else {}),
+                })
+            deleted = [dict(d) for d in (store.get('deleted') or [])][-100:]
+            data = {'monitors': items, 'deleted': deleted, 'ts': time.time(),
+                    'config': {'warn_orange': store['warn_orange'],
+                               'warn_red': store['warn_red'],
+                               'dedup_min': store['dedup_min'],
+                               'rules_version': 2,
+                               'rules': [dict(r) for r in (store.get('rules') or [])],
+                               'roi_rules': [dict(r) for r in (store.get('roi_rules') or [])]}}
+        tmp = SNAP_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, SNAP_PATH)
+    except Exception:
+        pass
+
+
+def request_report(refresh=False):
+    """登记一条「立即上报」指令：扩展 1 秒内轮询到后会立刻采集一次。
+    refresh=True：先 F5 刷新监控页再读取（手动「立即刷新」用，保证数据最新）。"""
+    with lock:
+        store['cmd_seq'] += 1
+        store['commands'].append({'seq': store['cmd_seq'], 'action': 'report',
+                                  'refresh': bool(refresh), 'ts': time.time()})
+        store['commands'] = store['commands'][-30:]
+
+
+def _pick_tab_from_mon(mon):
+    """从一个监控条目里挑出「正在监控的那张调控页」标签 tab_id。"""
+    if not mon:
+        return None
+    cands = [p for p in (mon.get('pages') or [])
+             if p.get('monitor') and p.get('tab_id') is not None]
+    if not cands:
+        return None
+    # 优先：有任务行的非详情页；其次有任务行；再其次任意监控页
+    cands.sort(key=lambda p: (0 if p.get('detail') else 2) + (1 if (p.get('rows') or 0) > 0 else 0),
+               reverse=True)
+    return cands[0].get('tab_id')
+
+
+def _pick_monitor_tab(row):
+    """挑出该直播间「正在监控的那张调控计划列表页」标签，随指令发给扩展，
+    让扩展直接激活这个标签（而不是同浏览器里其他千川页）。
+    调用方需已持 lock。"""
+    key = row.get('monitor') or ''
+    mon = store['monitors'].get(key)
+    if mon is None and row.get('browser_id'):
+        for m in store['monitors'].values():
+            if m.get('browser_id') == row.get('browser_id'):
+                mon = m
+                break
+    return _pick_tab_from_mon(mon)
+
+
+def enqueue_command(row, action='focus', maximized=True):
+    """登记一条「跳转千川 + 高亮标记」指令，供扩展轮询取走。
+    maximized=True：扩展定位到调控页面后把浏览器窗口保持「最大化」（普通最大化，不按 F11 全屏）。"""
+    with lock:
+        store['cmd_seq'] += 1
+        same = [r for r in store['hits'] if r.get('monitor') == row.get('monitor')]
+        if not same and row.get('name'):
+            same = [row]
+        _m0 = store['monitors'].get(row.get('monitor') or '') or {}
+        cmd = {
+            'seq': store['cmd_seq'],
+            'action': action,
+            'ts': time.time(),
+            'fullscreen': False,
+            'maximized': bool(maximized),
+            # 多浏览器时只让命中任务所在的那个浏览器实例执行（扩展按 browserId 过滤）
+            'browserId': row.get('browser_id') or '',
+            'monitor': row.get('monitor') or '',
+            'acct': _m0.get('acct') or '',   # 同浏览器多账号：扩展据此定位到该账号的调控页标签
+            # 直接告诉扩展要切到哪个标签：就是正在监控的那个调控计划列表标签
+            'tab_id': _pick_monitor_tab(row),
+            'room': row.get('live') or row.get('account') or '',
+            'id': row.get('id', ''),
+            'name': row.get('name', ''),
+            'plan': row.get('plan', ''),
+            'budget': row.get('budget'),
+            'cost': row.get('cost'),
+            'balance': row.get('balance'),
+            'pct': row.get('pct'),
+            'threshold': store['warn_red'],
+            'red_pct': store['warn_red'],
+            'orange_pct': store['warn_orange'],
+            # 预算档位规则参数：扩展在页面里按同一套规则判断「加预算后是否已不属于红色」
+            'rules': rule_payload(),
+            # 一并带上该直播间全部红色命中任务，供页面横幅列出并圈选
+            'hits': [{k: r.get(k) for k in ('id', 'name', 'budget', 'cost', 'balance', 'pct', 'plan', 'ptype', 'rule_tag', 'roi', 'roi_prev')}
+                     for r in same[:20]],
+        }
+        store['commands'].append(cmd)
+        # 保留最近 5 分钟 / 最多 30 条，避免无限增长
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+        store['last_focus'] = row.get('name') or row.get('id') or ''
+    return cmd
+
+
+def enqueue_clear(browser_id='', monitor_key=''):
+    """红色预警解除（预算加上去 / 阈值调高）后：只通知页面清掉圈选与横幅，
+    不切标签、不抢窗口、不全屏。"""
+    with lock:
+        store['cmd_seq'] += 1
+        cmd = {
+            'seq': store['cmd_seq'], 'action': 'clear', 'ts': time.time(),
+            'fullscreen': False,
+            'browserId': browser_id or '', 'monitor': monitor_key or '',
+            'hits': [],
+        }
+        store['commands'].append(cmd)
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+    return cmd
+
+
+def enqueue_sync(browser_id='', monitor_key='', hits=None, red_pct=None, orange_pct=None):
+    """红色名单减少（部分任务加了预算、仍有其他命中）时：同步页面横幅与圈选，
+    同样不切标签、不抢窗口、不全屏，也不重新刷新页面。"""
+    with lock:
+        store['cmd_seq'] += 1
+        cmd = {
+            'seq': store['cmd_seq'], 'action': 'sync', 'ts': time.time(),
+            'fullscreen': False,
+            'browserId': browser_id or '', 'monitor': monitor_key or '',
+            'threshold': store['warn_red'], 'red_pct': store['warn_red'],
+            'orange_pct': store['warn_orange'],
+            'rules': rule_payload(orange_pct, red_pct),
+            'hits': [{k: r.get(k) for k in ('id', 'name', 'budget', 'cost', 'balance', 'pct', 'plan', 'ptype', 'rule_tag', 'roi', 'roi_prev')}
+                     for r in (hits or [])[:20]],
+        }
+        store['commands'].append(cmd)
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+    return cmd
+
+
+def enqueue_open(mon, url):
+    """点击「开始监控」：让该账号所在浏览器的扩展打开（或激活）调控页标签。"""
+    with lock:
+        store['cmd_seq'] += 1
+        cmd = {
+            'seq': store['cmd_seq'], 'action': 'open', 'ts': time.time(),
+            'fullscreen': False, 'maximized': True,
+            'browserId': mon.get('browser_id') or '',
+            'monitor': mon.get('key') or '',
+            'aavid': mon.get('aavid') or '',
+            'name': mon.get('name') or '',
+            'url': url,
+            'tab_id': _pick_tab_from_mon(mon),
+        }
+        store['commands'].append(cmd)
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+    return cmd
+
+
+def enqueue_monitor_pause(monitor_key, paused):
+    """单个直播间 暂停 / 恢复监控：通知对应浏览器的扩展停止 / 恢复采集上报。"""
+    with lock:
+        mon = store['monitors'].get(monitor_key) or {}
+        bid = mon.get('browser_id') or ''
+        if not bid and str(monitor_key).startswith('b:'):
+            bid = str(monitor_key).split(':')[1]
+        store['cmd_seq'] += 1
+        cmd = {
+            'seq': store['cmd_seq'],
+            'action': 'pause_monitor' if paused else 'resume_monitor',
+            'ts': time.time(),
+            'fullscreen': False,
+            'browserId': bid,
+            'monitor': monitor_key,
+            'acct': mon.get('acct') or '',   # 按账号单独暂停（同一浏览器里别的账号照常采集）
+            'name': mon_display(mon) if mon else '',
+        }
+        store['commands'].append(cmd)
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+    return cmd
+
+
+def enqueue_extension_reload(only_bids=None):
+    """软件顶部「自动更新扩展」：给在线浏览器的扩展登记一条重载指令；
+    扩展 1 秒内轮询到后会执行 chrome.runtime.reload()，从磁盘重新加载最新扩展文件。
+    only_bids 不为 None 时只通知这些浏览器（离线浏览器跳过，避免把它重新打开）。"""
+    allow = set(only_bids) if only_bids is not None else None
+    with lock:
+        bids = []
+        for m in store['monitors'].values():
+            b = str(m.get('browser_id') or '').strip()
+            if b and b not in bids and (allow is None or b in allow):
+                bids.append(b)
+        seqs = {}
+        for b in bids:
+            store['cmd_seq'] += 1
+            seqs[b] = store['cmd_seq']
+            store['commands'].append({
+                'seq': store['cmd_seq'], 'action': 'reload_extension', 'ts': time.time(),
+                'fullscreen': False, 'browserId': b, 'name': '',
+            })
+        store['ext_reload_seq'] = seqs
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+    return bids
+
+
+def _ver_tuple(s):
+    parts = re.findall(r'\d+', str(s or ''))[:3]
+    while len(parts) < 3:
+        parts.append('0')
+    try:
+        return tuple(int(x) for x in parts)
+    except Exception:
+        return (0, 0, 0)
+
+
+def _strict_round_fresh(m):
+    """该浏览器扩展是否支持「每轮开始时先上报本轮开始心跳」（1.9.8+）。"""
+    return _ver_tuple(m.get('ext_ver') or '') >= MIN_VER_STRICT_FRESH
+
+
+def mon_deadline(m):
+    """该账号本轮数据最晚有效时间：过了这个时间还没收到新数据，就视为未检测到（不沿用旧数据）。"""
+    ts = float(m.get('last_ts') or 0)
+    if not ts:
+        return 0.0
+    if not _strict_round_fresh(m):
+        return ts + STALE_SECONDS
+    d = ts + SCAN_PERIOD_MIN * 60 + ROUND_START_SLACK
+    rts = float(m.get('round_ts') or 0)
+    if rts > ts:
+        d = max(d, rts + ROUND_GRACE_SECONDS)
+    return d
+
+
+def mon_is_online(m, now=None):
+    now = time.time() if now is None else now
+    ts = float(m.get('last_ts') or 0)
+    return bool(ts) and now <= mon_deadline(m)
+
+
+def mon_is_refreshing(m, now=None):
+    """本轮已开始刷新（收到本轮心跳）但新数据还没到：卡片显示「本轮刷新中」。"""
+    now = time.time() if now is None else now
+    ts = float(m.get('last_ts') or 0)
+    rts = float(m.get('round_ts') or 0)
+    return bool(rts > ts and now - rts < ROUND_GRACE_SECONDS and mon_is_online(m, now))
+
+
+def mon_has_monitor_page(m):
+    return any(p.get('monitor') for p in (m.get('pages') or []))
+
+
+def _today_monitor_url(u):
+    """把保存的监控页地址里的日期范围 dr= 改成今天（避免第二天打开看到旧日期数据）。"""
+    try:
+        today = datetime.now().strftime('%Y-%m-%d')
+        if re.search(r'([?&]dr=)[^&#]*', u):
+            return re.sub(r'([?&]dr=)[^&#]*',
+                          lambda m: m.group(1) + today + '%2C' + today, u)
+    except Exception:
+        pass
+    return u
+
+
+def monitor_entry_url(m):
+    """账号「开始监控」要打开的地址：优先上次监控页（日期改今天），否则按户ID进入投放管理。"""
+    u = str(m.get('monitor_url') or '').strip()
+    if u.startswith('http') and 'qianchuan.jinritemai.com' in u:
+        return _today_monitor_url(u)
+    aavid = str(m.get('aavid') or '').strip()
+    if aavid:
+        return 'https://qianchuan.jinritemai.com/uni-prom?aavid=%s' % aavid
+    return QIANCHUAN_HOME
+
+
+def _is_deleted_account(bid, aavid, acct=''):
+    """该上报是否属于已被用户删除的账号（忽略其上报，直到在「添加账号」里恢复）。
+    同一浏览器里别的千川户 / 别的标签分组（不同户ID 或不同 acct）不算，仍按新账号保存。
+    调用方需已持 lock。"""
+    bid = str(bid or '')
+    aavid = str(aavid or '')
+    acct = str(acct or '')
+    for d in store.get('deleted') or []:
+        db = str(d.get('browser_id') or '')
+        da = str(d.get('aavid') or '')
+        dc = str(d.get('acct') or '')
+        if aavid and da and aavid == da and (not bid or not db or bid == db):
+            return True
+        if acct and dc and acct == dc and (not bid or not db or bid == db):
+            return True
+        # 老记录既没户ID 也没账号分组键：按浏览器整体忽略（旧版单账号时的语义）
+        if bid and db and bid == db and not (aavid and da) and not (acct and dc) and (not acct or not dc):
+            return True
+    return False
+
+
+def prune_stale_runtime(now=None):
+    """本轮没检测到新数据（超过本轮有效时间仍没有新上报）的账号：清空所有旧运行数据
+    （任务、命中、余额/日预算/投放模式、直播间/直播状态、计划条数等），只保留账号标识
+    （直播间名、千川户名、户ID、监控页地址），卡片显示「离线 · 未检测到新数据」。
+    等浏览器重新打开并上报后，会自动显示新数据。调用方需已持 lock。"""
+    now = time.time() if now is None else now
+    changed = False
+    for m in store['monitors'].values():
+        ts = float(m.get('last_ts') or 0)
+        if ts and not mon_is_online(m, now):
+            if (m.get('rows') or m.get('hits') or m.get('orange') or m.get('plans')
+                    or m.get('pages') or m.get('tab_count') or m.get('hl_key')
+                    or m.get('last_alert_key') or m.get('last_alert_at')
+                    or m.get('last_orange_key') or m.get('last_empty_note')
+                    or m.get('lives') or m.get('plan_types') is not None
+                    or m.get('balance') is not None or m.get('daily') or m.get('mode')):
+                m['rows'] = []
+                m['hits'] = []
+                m['orange'] = []
+                m['plans'] = []
+                m['pages'] = []
+                m['tab_count'] = 0
+                m['page_errors'] = []
+                m['hl_key'] = ''
+                m['last_alert_key'] = ''
+                m['last_alert_at'] = 0
+                m['last_orange_key'] = ''
+                m['last_empty_note'] = ''
+                # 本次没有检测到：旧余额 / 日预算 / 模式 / 直播间状态 / 计划条数全部清空，不再沿用上一轮
+                m['balance'] = None
+                m['daily'] = ''
+                m['mode'] = ''
+                m['lives'] = []
+                m['plan_types'] = None
+                m['last_account_note'] = ''
+                m['round_ts'] = 0
+                changed = True
+    return changed
+
+
+def process_round(payload):
+    """扩展每轮开始（先 F5 刷新再采集）时发来的轻量心跳：记录本轮开始时间。
+    同一浏览器里可能有多个账号（多个标签分组）：心跳按 browser_id 记到该浏览器下所有「此刻还在线」的
+    账号上（已经离线的账号不会被同浏览器别的心跳带成在线）。到点还没收到某账号本轮上报 =
+    该账号的标签分组被关掉 / 浏览器关闭，不再沿用上一轮旧数据。"""
+    bid = str(payload.get('browserId') or '').strip()
+    if not bid:
+        return
+    now = time.time()
+    with lock:
+        for m in store['monitors'].values():
+            if str(m.get('browser_id') or '') != bid:
+                continue
+            if not mon_is_online(m, now):
+                continue
+            m['round_ts'] = now
+
+
+def _reg_app_path(exe_name):
+    paths = []
+    try:
+        import winreg
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            sub = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\%s' % exe_name
+            try:
+                with winreg.OpenKey(root, sub) as k:
+                    v = winreg.QueryValue(k, None)
+                    if v:
+                        paths.append(os.path.expandvars(str(v).strip().strip('"')))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return paths
+
+
+BROWSER_USER_DATA = {
+    'chrome': r'%LOCALAPPDATA%\Google\Chrome\User Data',
+    'edge': r'%LOCALAPPDATA%\Microsoft\Edge\User Data',
+    'brave': r'%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data',
+}
+_PROFILE_CACHE = {}   # browser_id -> (kind, profile_dir, profile_name)
+_PROFILE_SUFFIX = ('官方旗舰店', '旗舰店', '专卖店', '品牌店', '官方店', '店铺', '小店', '店')
+
+
+def _browser_kind(ua=''):
+    low = (ua or '').lower()
+    if 'edg/' in low or 'edge/' in low:
+        return 'edge'
+    if 'brave' in low:
+        return 'brave'
+    return 'chrome'
+
+
+def _norm_prof(s):
+    s = re.sub(r'[\s\-_·•|（）()\[\]【】]+', '', str(s or ''))
+    for suf in _PROFILE_SUFFIX:
+        if s.endswith(suf) and len(s) > len(suf):
+            s = s[:-len(suf)]
+            break
+    return s.lower()
+
+
+def _read_local_state_profiles(user_data):
+    """读取浏览器 User Data\\Local State 里的全部个人资料：{目录名: {name, shortcut}}。"""
+    out = {}
+    try:
+        with open(os.path.join(user_data, 'Local State'), 'r', encoding='utf-8') as f:
+            j = json.load(f)
+    except Exception:
+        return out
+    ic = ((j.get('profile') or {}).get('info_cache') or {})
+    if not isinstance(ic, dict):
+        return out
+    for d, v in ic.items():
+        if not isinstance(v, dict):
+            continue
+        if not os.path.isdir(os.path.join(user_data, d)):
+            continue
+        out[d] = {'name': str(v.get('name') or '').strip(),
+                  'shortcut': str(v.get('shortcut_name') or '').strip()}
+    return out
+
+
+def _profile_dir_by_storage(user_data, browser_id):
+    """扩展把 qcBrowserId 存在 chrome.storage.local（位于该个人资料目录下的 LevelDB），
+    扫描各个人资料的扩展本地存储，反查这个 browserId 属于哪个个人资料目录（如 Profile 3）。"""
+    bid = str(browser_id or '').strip()
+    if not bid:
+        return ''
+    needle = bid.encode('utf-8', 'ignore')
+    try:
+        names = os.listdir(user_data)
+    except Exception:
+        return ''
+    cands = []
+    for d in names:
+        les = os.path.join(user_data, d, 'Local Extension Settings')
+        if os.path.isdir(les):
+            try:
+                mt = os.path.getmtime(les)
+            except Exception:
+                mt = 0
+            cands.append((mt, d, les))
+    cands.sort(reverse=True)          # 最近用过的个人资料优先，命中即返回
+    for _mt, d, les in cands:
+        try:
+            exts = os.listdir(les)
+        except Exception:
+            continue
+        for ext in exts:
+            ed = os.path.join(les, ext)
+            try:
+                files = os.listdir(ed)
+            except Exception:
+                continue
+            for fn in files:
+                if not (fn.endswith('.log') or fn.endswith('.ldb') or fn.endswith('.sst')):
+                    continue
+                p = os.path.join(ed, fn)
+                try:
+                    if os.path.getsize(p) > 24 * 1024 * 1024:
+                        continue
+                    with open(p, 'rb') as fh:
+                        if needle in fh.read():
+                            return d
+                except Exception:
+                    continue
+    return ''
+
+
+def _profile_dir_by_name(profs, hints):
+    """兜底：按个人资料名称（Chrome 右上角头像菜单里的名字）与直播间名 / 千川户名匹配。"""
+    hs = []
+    for h in (hints or []):
+        n = _norm_prof(h)
+        if len(n) >= 2 and n not in hs:
+            hs.append(n)
+    if not hs:
+        return ''
+    best, best_score, second = '', 0, 0
+    for d, v in profs.items():
+        pnames = [_norm_prof(v.get('name')), _norm_prof(v.get('shortcut'))]
+        m = re.search(r'[（(]([^（）()]+)[)）]', v.get('shortcut') or '')
+        if m:
+            pnames.append(_norm_prof(m.group(1)))
+        pnames = [x for x in pnames if len(x) >= 2]
+        sc = 0
+        for pn in pnames:
+            for h in hs:
+                if pn == h:
+                    sc = max(sc, 100 + len(pn))
+                elif len(pn) >= 3 and len(h) >= 3 and (pn in h or h in pn):
+                    sc = max(sc, 60 + min(len(pn), len(h)))
+                else:
+                    a = {pn[i:i + 2] for i in range(len(pn) - 1)}
+                    b = {h[i:i + 2] for i in range(len(h) - 1)}
+                    if a and b:
+                        dice = 2.0 * len(a & b) / (len(a) + len(b))
+                        if dice >= 0.75:
+                            sc = max(sc, int(dice * 50))
+        if sc > best_score:
+            best, second, best_score = d, best_score, sc
+        elif sc > second:
+            second = sc
+    if best and best_score >= 40 and best_score - second >= 8:
+        return best
+    return ''
+
+
+def resolve_browser_profile(browser_id='', ua='', hints=None):
+    """找出该账号浏览器对应的 Chrome 个人资料（多开 Profile）。
+    返回 (kind, profile_dir, profile_name)；找不到返回 ('', '', '')。"""
+    bid = str(browser_id or '').strip()
+    if bid and bid in _PROFILE_CACHE:
+        return _PROFILE_CACHE[bid]
+    kind = _browser_kind(ua)
+    ud = os.path.expandvars(BROWSER_USER_DATA.get(kind, ''))
+    if not ud or not os.path.isdir(ud):
+        return ('', '', '')
+    profs = _read_local_state_profiles(ud)
+    if not profs:
+        return ('', '', '')
+    d = ''
+    try:
+        d = _profile_dir_by_storage(ud, bid)
+    except Exception:
+        d = ''
+    if not d:
+        d = _profile_dir_by_name(profs, hints)
+    if not d:
+        return ('', '', '')
+    res = (kind, d, (profs.get(d) or {}).get('name') or d)
+    if bid:
+        _PROFILE_CACHE[bid] = res
+    return res
+
+
+def _qc_browser_id_in_storage(storage_root):
+    """在某个 Chrome 个人资料的 Local Extension Settings 里找本扩展写在 chrome.storage.local 的
+    qcBrowserId（= 该个人资料里扩展的 browserId）。找到返回它的值，否则返回 ''。"""
+    try:
+        exts = os.listdir(storage_root)
+    except Exception:
+        return ''
+    for ext in exts:
+        ed = os.path.join(storage_root, ext)
+        try:
+            files = os.listdir(ed)
+        except Exception:
+            continue
+        for fn in files:
+            if not (fn.endswith('.log') or fn.endswith('.ldb') or fn.endswith('.sst')):
+                continue
+            p = os.path.join(ed, fn)
+            try:
+                if os.path.getsize(p) > 24 * 1024 * 1024:
+                    continue
+                with open(p, 'rb') as fh:
+                    blob = fh.read()
+            except Exception:
+                continue
+            i = blob.find(b'qcBrowserId')
+            if i < 0:
+                continue
+            seg = blob[i:i + 160].decode('utf-8', 'ignore')
+            m = re.search(r'"(b[0-9a-z]{4,40})"', seg)
+            if m:
+                return m.group(1)
+    return ''
+
+
+def scan_extension_browsers():
+    """扫描本机 Chrome / Edge / Brave 的所有个人资料：找出装了本扩展（有 qcBrowserId）的个人资料。
+    返回 [{kind, browser, profile_dir, profile_name, browser_id}]（每个个人资料一条）。"""
+    kind_name = {'chrome': 'Chrome', 'edge': 'Edge', 'brave': 'Brave'}
+    out = []
+    for kind, tpl in BROWSER_USER_DATA.items():
+        ud = os.path.expandvars(tpl or '')
+        if not ud or not os.path.isdir(ud):
+            continue
+        profs = _read_local_state_profiles(ud)
+        try:
+            dirs = os.listdir(ud)
+        except Exception:
+            continue
+        for d in dirs:
+            les = os.path.join(ud, d, 'Local Extension Settings')
+            if not os.path.isdir(les):
+                continue
+            bid = _qc_browser_id_in_storage(les)
+            if not bid:
+                continue
+            out.append({'kind': kind, 'browser': kind_name.get(kind, kind),
+                        'profile_dir': d,
+                        'profile_name': (profs.get(d) or {}).get('name') or d,
+                        'browser_id': bid})
+    return out
+
+
+def profile_dir_exists_locally(profile_dir):
+    """这个 Chrome 个人资料目录在本机是否存在（存档可能来自别的电脑）。"""
+    d = str(profile_dir or '').strip()
+    if not d:
+        return False
+    for tpl in BROWSER_USER_DATA.values():
+        ud = os.path.expandvars(tpl or '')
+        if ud and os.path.isdir(os.path.join(ud, d)):
+            return True
+    return False
+
+
+def _find_browser_exe(ua=''):
+    """按上次上报的 UA 优先找 Chrome / Edge（用于账号浏览器没开时自动启动）。"""
+    order = {'edge': ['edge', 'chrome'],
+             'brave': ['brave', 'chrome', 'edge']}.get(_browser_kind(ua), ['chrome', 'edge'])
+    meta = {
+        'chrome': ('chrome.exe', [
+            r'%ProgramFiles%\Google\Chrome\Application\chrome.exe',
+            r'%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe',
+            r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe']),
+        'edge': ('msedge.exe', [
+            r'%ProgramFiles%\Microsoft\Edge\Application\msedge.exe',
+            r'%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe']),
+        'brave': ('brave.exe', [
+            r'%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe',
+            r'%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe',
+            r'%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe']),
+    }
+    for name in order:
+        exe_name, paths = meta[name]
+        for c in _reg_app_path(exe_name) + [os.path.expandvars(p) for p in paths]:
+            if c and os.path.isfile(c):
+                return c, name
+    return '', ''
+
+
+def open_url_in_browser(url, ua='', browser_id='', hints=None, profile_dir=''):
+    """兜底：启动 / 唤醒对应浏览器，并用该账号自己的浏览器个人资料（多开 Profile）打开 url。
+    返回 (ok, 说明)。"""
+    exe, name = _find_browser_exe(ua)
+    if not exe:
+        return False, '未找到 Chrome / Edge 浏览器'
+    pdir = str(profile_dir or '').strip()
+    pname = ''
+    # 存档里的个人资料目录可能是别的电脑的（例如发送给同事的存档）：本机没有这个个人资料就不能用，
+    # 否则 Chrome 会拿这个目录名新建一个空白个人资料窗口（看起来像「新建了一个浏览器登录」）
+    if pdir and not profile_dir_exists_locally(pdir):
+        pdir = ''
+    if not pdir and (browser_id or hints):
+        try:
+            kind, pdir, pname = resolve_browser_profile(browser_id, ua, hints)
+        except Exception:
+            pdir, pname = '', ''
+    try:
+        flags = (0x00000008 | 0x00000200) if os.name == 'nt' else 0  # DETACHED | NEW_GROUP
+        args = [exe]
+        if pdir:
+            # 关键：指定个人资料，否则 Chrome 只会用默认 / 上次使用的那个身份打开
+            args.append('--profile-directory=%s' % pdir)
+        args.append(url)
+        subprocess.Popen(args, close_fds=True, creationflags=flags)
+        label = {'chrome': 'Chrome', 'edge': 'Edge', 'brave': 'Brave'}.get(name, name)
+        if pdir:
+            return True, '%s 个人资料「%s」(%s)' % (label, pname or pdir, pdir)
+        return True, '%s（%s）' % (label, exe)
+    except Exception as e:
+        return False, str(e)
+
+
+BROWSER_HINTS = ('Google Chrome', 'Microsoft Edge', 'Chromium', 'Brave', 'Vivaldi',
+                 'Opera', '360', 'QQ浏览器', 'QQBrowser', '夸克', 'Quark', '搜狗', 'Sogou')
+FOCUS_KW = (('投放管理', 120), ('调控', 100), ('千川', 90), ('计划', 18), ('广告', 8))
+
+
+def _is_browser_title(title):
+    t = (title or '').strip()
+    return any(h in t for h in BROWSER_HINTS) or t.endswith('浏览器')
+
+
+def list_browser_windows():
+    """枚举所有 Chromium 系浏览器顶层窗口（Chrome/Edge/360 等），按 Z 序从上到下。
+    排除 WorkBuddy / 飞书 / QQ宠物 这类同样用 Chrome_WidgetWin 的套壳应用。"""
+    u = ctypes.windll.user32
+    CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    out = []
+
+    def each(h, _):
+        if not u.IsWindowVisible(h):
+            return True
+        cls = ctypes.create_unicode_buffer(128)
+        u.GetClassNameW(h, cls, 128)
+        if 'Chrome_WidgetWin' not in cls.value:
+            return True
+        n = u.GetWindowTextLengthW(h)
+        if n <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        u.GetWindowTextW(h, buf, n + 1)
+        title = buf.value
+        if not _is_browser_title(title):
+            return True
+        pid = wt.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        rect = wt.RECT()
+        u.GetWindowRect(h, ctypes.byref(rect))
+        area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+        out.append({'hwnd': h, 'title': title, 'pid': pid.value,
+                    'minimized': bool(u.IsIconic(h)), 'area': area})
+        return True
+
+    u.EnumWindows(CB(each), 0)
+    return out
+
+
+def _window_score(w):
+    s = 0
+    for kw, wt_ in FOCUS_KW:
+        if kw in w['title']:
+            s += wt_
+    if 'Google Chrome' in w['title']:
+        s += 6
+    if not w['minimized']:
+        s += 2
+    return s
+
+
+def _activate_window(hwnd):
+    """把指定顶层窗口恢复、取消最小化并真正拉到前台（跨进程/解锁前台锁）。"""
+    u = ctypes.windll.user32
+    h = wt.HWND(hwnd)
+    # 仅最小化时恢复：全屏/最大化窗口保持原状态，避免把浏览器全屏还原成小窗
+    if u.IsIconic(h):
+        u.ShowWindow(h, 9)                      # SW_RESTORE
+    # 轻敲一次 ALT，解除系统的前台锁（不改变任何应用状态）
+    u.keybd_event(0x12, 0, 0, 0)
+    u.keybd_event(0x12, 0, 2, 0)
+    try:
+        u.SwitchToThisWindow(h, True)
+    except Exception:
+        pass
+    fg = u.GetForegroundWindow()
+    tid_fg = u.GetWindowThreadProcessId(fg, 0) if fg else 0
+    tid_me = ctypes.windll.kernel32.GetCurrentThreadId()
+    attached = False
+    if tid_fg and tid_fg != tid_me:
+        attached = bool(u.AttachThreadInput(tid_me, tid_fg, True))
+    u.BringWindowToTop(h)
+    u.SetForegroundWindow(h)
+    if attached:
+        u.AttachThreadInput(tid_me, tid_fg, False)
+    if u.GetForegroundWindow() != hwnd:
+        # 兜底：只有还没到前台才短暂 TOPMOST 再还原；正常情况不碰窗口层级/状态，
+        # 以免把 Chrome 的全屏（F11）顶掉变成最大化/窗口模式
+        try:
+            flags = 0x0001 | 0x0002 | 0x0040            # NOSIZE | NOMOVE | SHOWWINDOW
+            u.SetWindowPos(h, wt.HWND(-1), 0, 0, 0, 0, flags)   # TOPMOST
+            u.SetWindowPos(h, wt.HWND(-2), 0, 0, 0, 0, 0x0001 | 0x0002)  # NOTOPMOST
+            u.SwitchToThisWindow(h, True)
+            u.SetForegroundWindow(h)
+        except Exception:
+            pass
+    return u.GetForegroundWindow() == hwnd
+
+
+def focus_chrome():
+    """把千川所在的浏览器窗口拉到前台。
+    返回 (是否置前成功, 窗口标题, 标题是否命中千川关键词)。"""
+    try:
+        wins = list_browser_windows()
+        if not wins:
+            return False, '', False
+        # 分数高者优先；同分时保持 Z 序（更靠上的窗口优先）
+        idx, w = max(enumerate(wins), key=lambda p: (_window_score(p[1]), -p[0]))
+        matched = _window_score(w) >= 18
+        ok = _activate_window(w['hwnd'])
+        return ok, w['title'], matched
+    except Exception:
+        return False, '', False
+
+
+def _already_running():
+    """双击第二次时检测到已运行的实例（端口 8765 有响应）。"""
+    try:
+        import urllib.request
+        with urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=1.2) as r:
+            return b'"ok"' in r.read()
+    except Exception:
+        return False
+
+
+def bring_window_by_title(keyword):
+    """按标题关键词找到窗口并置前（用于重复启动时唤起已运行实例）。"""
+    try:
+        u = ctypes.windll.user32
+        CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+        hit = []
+
+        def each(h, _):
+            if not u.IsWindowVisible(h):
+                return True
+            n = u.GetWindowTextLengthW(h)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(h, buf, n + 1)
+            if keyword in buf.value:
+                hit.append(h)
+                return False
+            return True
+
+        u.EnumWindows(CB(each), 0)
+        if hit:
+            return _activate_window(hit[0])
+    except Exception:
+        pass
+    return False
+
+
+def _wait_ack(seq, timeout=3.2):
+    """等扩展对某条指令的确认；返回 ack 字典或 None。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        with lock:
+            a = store['acks'].get(str(seq))
+        if a:
+            return a
+        time.sleep(0.15)
+    with lock:
+        return store['acks'].get(str(seq))
+
+
+def _ext_online():
+    """本机扩展最近是否有上报（判断扩展是否已加载 / 在线）。"""
+    with lock:
+        ts = store['last_ts']
+    return bool(ts) and (time.time() - ts <= STALE_SECONDS)
+
+
+def _auto_focus_browser(seq, label):
+    """红色预警触发：由命中任务所在直播间的扩展完成「切到监控的调控计划列表 → 保持最大化 →
+    圈选命中任务」。这里不再用系统 API 去拉浏览器窗口/改窗口层级：那会把浏览器窗口状态
+    弄乱，多开浏览器时还可能把别的直播间窗口拉到前面。
+    只有确认扩展不在线（没装 / 已停用）时，才退回把浏览器窗口置前。"""
+    if _wait_ack(seq, 3.2):
+        return                      # 扩展已确认：/ack 里已写日志（含是否全屏）
+    if not _ext_online():
+        ok, win, matched = focus_chrome()
+        if win:
+            log('已自动切到浏览器窗口：%s%s' % (win[:48], '' if ok else '（置前未确认，可能被系统拦截）'))
+        else:
+            log('未能自动切到浏览器：未找到已打开的 Chrome / Edge 窗口（请先打开千川后台）')
+    _watch_auto_jump(seq, label)
+
+
+def _watch_auto_jump(seq, label):
+    """触发后 9 秒仍没有扩展的圈选确认：提示一次（3 分钟内不重复刷屏）。"""
+    time.sleep(9.0)
+    with lock:
+        if store['acks'].get(str(seq)):
+            return
+        now = time.time()
+        if now - store.get('last_auto_warn', 0) < 180:
+            return
+        store['last_auto_warn'] = now
+    log('自动切换未确认（%s）：扩展未回报「已切到调控计划列表并最大化」；'
+        '若未自动切换/最大化，请到 chrome://extensions 点本扩展的刷新图标（更新到最新版），并在调控页按 F5' % label)
+
+
+def _watch_jump(seq, label):
+    """等待扩展确认定位；扩展在线就交给扩展切标签并保持最大化（不切 F11 全屏），
+    扩展不在线时才退回把浏览器窗口置前并提示。"""
+    if _wait_ack(seq, 3.2):
+        return                      # 扩展已确认：/ack 里已写日志（含是否全屏）
+    with lock:
+        last_ts = store['last_ts']
+    now = time.time()
+    if not last_ts:
+        log('跳转提示：扩展从未上报数据——请运行「1_先安装扩展.bat」加载扩展；当前只置前浏览器窗口，无法自动切到调控页并圈选任务')
+        focus_chrome()
+        return
+    if now - last_ts > STALE_SECONDS:
+        log('跳转提示：扩展已 %d 秒无上报（可能被刷新/停用）——请到 chrome://extensions 刷新扩展后重试；当前只置前浏览器窗口'
+            % int(now - last_ts))
+        focus_chrome()
+        return
+    # 扩展在线但还没确认（页面可能正在刷新/注入脚本）：再等一会儿
+    if not _wait_ack(seq, 5.0):
+        log('跳转提示：扩展 8 秒内未确认圈选（%s）——请确认千川后台标签仍打开且停在投放管理页' % label)
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _plan_type_counts(pages_info, rows=None):
+    """统计单个账号（浏览器）当前在监控的追投计划条数：只数调控表里的追投计划
+    （扩展已跳过主计划），按「追投方式」列分类：控成本追投 → 控成本计划，放量追投 → 放量计划。
+    页面没有「追投方式」列（旧版扩展 / 非调控页）时返回 None（界面显示「—」）。"""
+    has_col = any(isinstance(p.get('plan_types'), dict) for p in (pages_info or []))
+    if not has_col:
+        return None
+    cost = volume = 0
+    for r in (rows or []):
+        t = str((r or {}).get('ptype') or '')
+        if '控成本' in t:
+            cost += 1
+        elif '放量' in t:
+            volume += 1
+    if rows is None:
+        # 没有行数据时按页面计数兜底（此刻通常为 0 条调控中任务）
+        for p in (pages_info or []):
+            pt = p.get('plan_types')
+            if not isinstance(pt, dict):
+                continue
+            try:
+                cost = max(cost, int(pt.get('cost') or 0))
+                volume = max(volume, int(pt.get('volume') or 0))
+            except (TypeError, ValueError):
+                pass
+    return {'cost': cost, 'volume': volume}
+
+
+def fmt_age(sec):
+    """把秒数格式化成「x 秒 / x 分 x 秒 / x 小时 x 分」。"""
+    sec = int(max(0, sec))
+    if sec < 60:
+        return '%d 秒' % sec
+    if sec < 3600:
+        return '%d 分 %d 秒' % (sec // 60, sec % 60)
+    if sec < 86400:
+        return '%d 小时 %d 分' % (sec // 3600, (sec % 3600) // 60)
+    return '%d 天' % (sec // 86400)
+
+
+def describe_pages(pages):
+    if not pages:
+        return '没有检测到千川标签页（请确认已打开千川后台并启用扩展）'
+    mon = sum(1 for p in pages if p.get('monitor'))
+    det = sum(1 for p in pages if p.get('detail'))
+    other = len(pages) - det - mon
+    parts = []
+    if mon:
+        parts.append('调控监控页 %d 个' % mon)
+    if det:
+        parts.append('计划详情页 %d 个（仅当前停在「调控」子标签才采集）' % det)
+    if other:
+        parts.append('其他千川页 %d 个' % other)
+    s = '共 %d 个千川标签：%s。' % (len(pages), '，'.join(parts))
+    if not mon:
+        s += ('没找到停在「调控」子标签且能读到任务表的页面：请把专门看调控的标签切回「调控」，'
+              '并到 chrome://extensions 点本扩展的刷新图标（更新到最新版）后在该页按 F5。')
+    else:
+        s += '调控页表格可能还没加载完，稍等或在该页点一次「刷新」按钮。'
+    return s
+
+
+BASE_RULE_ID = 'base'   # 默认规则（未命中其他规则时生效）：同样是规则列表里的一条，可编辑/删除
+
+
+def default_rules(orange_pct=None, red_pct=None):
+    """默认的预算档位规则（与旧版硬编码档位完全等价）：
+      · 预算 < 200：占比 ≥40% 橙 / ≥50% 红；
+      · 预算 > 2000：余额 <800 橙 / <500 红（优先于 >1000 档）；
+      · 预算 > 1000：余额 <500 橙 / <300 红；
+      · 默认规则（全部预算兜底，id='base'）：按消耗占比（初始 50% 橙 / 70% 红，以 store 为准），
+        同时在规则管理里可像其他规则一样编辑或删除。"""
+    o = float(store['warn_orange'] if orange_pct is None else orange_pct)
+    r = float(store['warn_red'] if red_pct is None else red_pct)
+    return [
+        {'id': 'small', 'min': None, 'min_inc': False, 'max': TIER_SMALL_BUDGET,
+         'max_inc': False, 'mode': 'pct',
+         'orange': TIER_SMALL_ORANGE_PCT, 'red': TIER_SMALL_RED_PCT},
+        {'id': 'high', 'min': TIER_HIGH_BUDGET, 'min_inc': False, 'max': None,
+         'max_inc': False, 'mode': 'remain',
+         'orange': TIER_HIGH_ORANGE_LEFT, 'red': TIER_HIGH_RED_LEFT},
+        {'id': 'mid', 'min': TIER_MID_BUDGET, 'min_inc': False, 'max': None,
+         'max_inc': False, 'mode': 'remain',
+         'orange': TIER_MID_ORANGE_LEFT, 'red': TIER_MID_RED_LEFT},
+        {'id': BASE_RULE_ID, 'min': None, 'min_inc': False, 'max': None,
+         'max_inc': False, 'mode': 'pct', 'orange': o, 'red': r},
+    ]
+
+
+def get_base_rule(rules=None):
+    """取「默认规则」条目（id='base'）；被删除后返回 None。"""
+    rs = store['rules'] if rules is None else rules
+    for rl in rs or []:
+        if isinstance(rl, dict) and rl.get('id') == BASE_RULE_ID:
+            return rl
+    return None
+
+
+def sync_warn_from_base(rules=None):
+    """默认规则是占比方式时，把它的阈值同步到 warn_orange / warn_red（旧协议与状态接口兼容用）。"""
+    rl = get_base_rule(rules)
+    if not rl or rl.get('mode') == 'remain':
+        return
+    try:
+        o, r = float(rl.get('orange')), float(rl.get('red'))
+        if 0 < o < r <= 100:
+            store['warn_orange'], store['warn_red'] = o, r
+    except (TypeError, ValueError):
+        pass
+
+
+def new_base_rule(orange_pct=None, red_pct=None):
+    """新建一条「默认规则」：全部预算、按消耗占比。"""
+    o = float(store['warn_orange'] if orange_pct is None else orange_pct)
+    r = float(store['warn_red'] if red_pct is None else red_pct)
+    if not (0 < o < r <= 100):
+        o, r = 50.0, 75.0
+    return {'id': BASE_RULE_ID, 'min': None, 'min_inc': False, 'max': None,
+            'max_inc': False, 'mode': 'pct', 'orange': o, 'red': r}
+
+
+def new_rule_id(used=None):
+    """生成不重复的规则 id。"""
+    used = set(used or ())
+    base = 'r%d' % int(time.time() * 1000)
+    rid = base
+    n = 0
+    while rid in used:
+        n += 1
+        rid = base + '_%d' % n
+    return rid
+
+
+def _num_or_none(v):
+    if v is None or v == '':
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x):
+        return None
+    return x
+
+
+def normalize_rule(d):
+    """校验并规范化一条规则；非法返回 None。mode: 'pct' 按占比 / 'remain' 按剩余预算。"""
+    if not isinstance(d, dict):
+        return None
+    mode = 'remain' if str(d.get('mode')) in ('remain', 'left', 'balance') else 'pct'
+    mn = _num_or_none(d.get('min'))
+    mx = _num_or_none(d.get('max'))
+    if d.get('min') not in (None, '') and mn is None:
+        return None
+    if d.get('max') not in (None, '') and mx is None:
+        return None
+    if mn is not None and mn < 0:
+        return None
+    if mx is not None and mx < 0:
+        return None
+    if mn is not None and mx is not None and mn >= mx:
+        return None
+    o = _num_or_none(d.get('orange'))
+    r = _num_or_none(d.get('red'))
+    if o is None or r is None:
+        return None
+    if mode == 'pct':
+        if not (0 < o < r <= 100):
+            return None
+    else:
+        if not (0 <= r < o):
+            return None
+    rid = str(d.get('id') or '').strip()[:40] or new_rule_id()
+    return {
+        'id': rid,
+        'min': mn,
+        'min_inc': bool(d.get('min_inc')) if mn is not None else False,
+        'max': mx,
+        'max_inc': bool(d.get('max_inc')) if mx is not None else False,
+        'mode': mode,
+        'orange': o,
+        'red': r,
+    }
+
+
+def sanitize_rules(raw):
+    """清洗规则列表（去重 id、丢弃非法项）；不是列表时返回空列表。"""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    seen = set()
+    for item in raw[:40]:
+        rl = normalize_rule(item)
+        if rl is None:
+            continue
+        if rl['id'] in seen:
+            rl['id'] = new_rule_id(seen)
+        seen.add(rl['id'])
+        out.append(rl)
+    return out
+
+
+def new_roi_rule_id(existing=None):
+    used = set(existing or [])
+    base = 'roi-%d' % int(time.time() * 1000)
+    rid = base
+    n = 1
+    while rid in used:
+        n += 1
+        rid = '%s-%d' % (base, n)
+    return rid
+
+
+def normalize_roi_rule(d):
+    """校验并规整一条 调控支付ROI 预警规则；非法返回 None。
+    {id, enabled, min_cost, kind('value'|'drop'), orange, red}"""
+    if not isinstance(d, dict):
+        return None
+    try:
+        o = float(d.get('orange'))
+        r = float(d.get('red'))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(o) and math.isfinite(r)):
+        return None
+    try:
+        mn = float(d.get('min_cost') or 0.0)
+    except (TypeError, ValueError):
+        mn = 0.0
+    if not math.isfinite(mn) or mn < 0:
+        mn = 0.0
+    kind = 'drop' if str(d.get('kind') or '').strip() == 'drop' else 'value'
+    if kind == 'value':
+        if not (0 < r <= o):          # ROI ≤ 阈值：红色阈值不能高于橙色阈值
+            return None
+    else:
+        if not (0 < o < r <= 1000):    # 下降 ≥ 阈值%：橙色要小于红色
+            return None
+    rid = str(d.get('id') or '').strip()[:40]
+    return {'id': rid, 'enabled': bool(d.get('enabled', True)), 'min_cost': mn,
+            'kind': kind, 'orange': o, 'red': r}
+
+
+def sanitize_roi_rules(raw):
+    out = []
+    if not isinstance(raw, list):
+        return out
+    used = []
+    for item in raw[:40]:
+        rl = normalize_roi_rule(item)
+        if rl is None:
+            continue
+        if not rl['id'] or rl['id'] in used:
+            rl['id'] = new_roi_rule_id(used)
+        used.append(rl['id'])
+        out.append(rl)
+    return out
+
+
+def roi_rule_desc(rr):
+    """一条 ROI 规则的一句话说明（主界面摘要 / 规则列表用）。"""
+    try:
+        mn = float(rr.get('min_cost') or 0.0)
+    except (TypeError, ValueError):
+        mn = 0.0
+    pre = ('消耗>%g ' % mn) if mn > 0 else ''
+    if str(rr.get('kind') or '') == 'drop':
+        return '%sROI较上轮↓≥%g%%橙 / ≥%g%%红' % (pre, rr.get('orange'), rr.get('red'))
+    return '%sROI≤%g橙 / ≤%g红' % (pre, rr.get('orange'), rr.get('red'))
+
+
+def rule_matches(rule, budget):
+    """budget 是否落在该规则的预算范围内（边界严格按 min_inc / max_inc 判断）。"""
+    b = float(budget or 0.0)
+    mn, mx = rule.get('min'), rule.get('max')
+    if mn is not None:
+        if rule.get('min_inc'):
+            if b < mn:
+                return False
+        elif b <= mn:
+            return False
+    if mx is not None:
+        if rule.get('max_inc'):
+            if b > mx:
+                return False
+        elif b >= mx:
+            return False
+    return True
+
+
+def _rule_specificity(rule):
+    """匹配优先级：范围更窄（更具体）的规则优先。
+    两端都有界 > 单边有界 > 全部预算；同为单边时下界越高 / 上界越低越优先；
+    同范围按列表先后。"""
+    mn, mx = rule.get('min'), rule.get('max')
+    if mn is not None and mx is not None:
+        return (0, mx - mn)
+    if mn is not None:
+        return (1, -mn)
+    if mx is not None:
+        return (1, mx)
+    return (2, 0.0)
+
+
+def pick_rule(budget, rules=None):
+    """选出预算对应的规则；没有规则匹配时返回 None（该任务不预警）。"""
+    rs = store['rules'] if rules is None else rules
+    best, best_key = None, None
+    for i, rl in enumerate(rs or []):
+        if not isinstance(rl, dict) or not rule_matches(rl, budget):
+            continue
+        key = _rule_specificity(rl) + (i,)
+        if best_key is None or key < best_key:
+            best_key, best = key, rl
+    return best
+
+
+def _fmt_num(x):
+    return '%g' % float(x)
+
+
+def rule_range_tag(rule):
+    """规则预算范围的短标签：预算<200 / 预算>1000 / 预算300~500；全部预算返回 ''。"""
+    mn, mx = rule.get('min'), rule.get('max')
+    if mn is not None and mx is not None:
+        return '预算%s~%s' % (_fmt_num(mn), _fmt_num(mx))
+    if mn is not None:
+        return '预算%s%s' % ('≥' if rule.get('min_inc') else '>', _fmt_num(mn))
+    if mx is not None:
+        return '预算%s%s' % ('≤' if rule.get('max_inc') else '<', _fmt_num(mx))
+    return ''
+
+
+def rule_range_label(rule):
+    """规则预算范围的中文描述（规则管理 / 编辑窗用）。"""
+    mn, mx = rule.get('min'), rule.get('max')
+    if mn is not None and mx is not None:
+        return '预算 %s %s 元 ～ %s %s 元' % (
+            '不低于' if rule.get('min_inc') else '高于', _fmt_num(mn),
+            '不高于' if rule.get('max_inc') else '低于', _fmt_num(mx))
+    if mn is not None:
+        return '预算 %s %s 元' % ('不低于' if rule.get('min_inc') else '高于', _fmt_num(mn))
+    if mx is not None:
+        return '预算 %s %s 元' % ('不高于' if rule.get('max_inc') else '低于', _fmt_num(mx))
+    return '全部预算'
+
+
+def rule_tag_for(rule, line):
+    """命中/接近阈值时展示的规则短标签，例如「预算>1000 余额<300」「预算300~500 占比≥50%」。"""
+    body = ('占比≥%g%%' % line) if rule.get('mode') == 'pct' else ('余额<%g' % line)
+    prefix = rule_range_tag(rule)
+    return (prefix + ' ' + body) if prefix else body
+
+
+def rule_line_short(rule):
+    """规则的一句话说明（主界面规则摘要用）。"""
+    prefix = rule_range_tag(rule)
+    if rule.get('mode') == 'pct':
+        body = '占比 ≥%g%%橙 / ≥%g%%红' % (rule.get('orange'), rule.get('red'))
+    else:
+        body = '余额 <%g橙 / <%g红' % (rule.get('orange'), rule.get('red'))
+    return ('%s：%s' % (prefix, body)) if prefix else ('全部预算：' + body)
+
+
+def rule_detail(rule):
+    """规则管理列表里的两行说明：(范围标题, 监控方式与阈值)。"""
+    title = rule_range_label(rule)
+    if rule.get('mode') == 'pct':
+        detail = ('按消耗占比：≥%g%% 橙色（软件内） / ≥%g%% 红色（全屏）'
+                  % (rule.get('orange'), rule.get('red')))
+    else:
+        detail = ('按剩余预算：< %g 元 橙色（软件内） / < %g 元 红色（全屏）'
+                  % (rule.get('orange'), rule.get('red')))
+    return title, detail
+
+
+def build_rule_from_fields(lower_op, lower_val, upper_op, upper_val,
+                           mode, orange_str, red_str, rid=''):
+    """把编辑窗里的表单字段校验成一条规则，返回 (rule, error)。纯函数，方便测试。"""
+    mn = mx = None
+    if lower_op == '大于':
+        linc = False
+    elif lower_op == '大于等于':
+        linc = True
+    elif lower_op == '不限制':
+        linc = False
+    else:
+        return None, '请选择预算下限的比较方式'
+    if lower_op != '不限制':
+        s = str(lower_val or '').strip()
+        if not s:
+            return None, '请填写预算下限金额（或把下限改为「不限制」）'
+        try:
+            mn = float(s)
+        except ValueError:
+            return None, '预算下限必须是数字'
+        if not math.isfinite(mn) or mn < 0:
+            return None, '预算下限不能小于 0'
+    if upper_op == '小于':
+        uinc = False
+    elif upper_op == '小于等于':
+        uinc = True
+    elif upper_op == '不限制':
+        uinc = False
+    else:
+        return None, '请选择预算上限的比较方式'
+    if upper_op != '不限制':
+        s = str(upper_val or '').strip()
+        if not s:
+            return None, '请填写预算上限金额（或把上限改为「不限制」）'
+        try:
+            mx = float(s)
+        except ValueError:
+            return None, '预算上限必须是数字'
+        if not math.isfinite(mx) or mx < 0:
+            return None, '预算上限不能小于 0'
+    if mn is not None and mx is not None and mn >= mx:
+        return None, '预算下限必须小于上限'
+    try:
+        o = float(str(orange_str).strip())
+        r = float(str(red_str).strip())
+    except (TypeError, ValueError):
+        return None, '橙色 / 红色阈值必须是数字'
+    if not (math.isfinite(o) and math.isfinite(r)):
+        return None, '橙色 / 红色阈值必须是数字'
+    md = 'remain' if mode == 'remain' else 'pct'
+    if md == 'pct':
+        if not (0 < o < r <= 100):
+            return None, '按占比时需满足：0 < 橙色阈值 < 红色阈值 ≤ 100'
+    else:
+        if not (0 <= r < o):
+            return None, '按剩余预算时需满足：0 ≤ 红色阈值 < 橙色阈值'
+    rule = normalize_rule({
+        'id': rid or new_rule_id(), 'min': mn, 'min_inc': linc, 'max': mx, 'max_inc': uinc,
+        'mode': md, 'orange': o, 'red': r,
+    })
+    if rule is None:
+        return None, '规则参数无效，请检查输入'
+    return rule, ''
+
+
+def rule_payload(orange_pct=None, red_pct=None, rules=None):
+    """下发给扩展的规则参数（content.js 的 evalBudget 按同一套规则判断命中任务是否仍为红色）。"""
+    rs = store['rules'] if rules is None else rules
+    return {
+        'items': [dict(r) for r in (rs or [])],
+        'base_orange_pct': float(store['warn_orange'] if orange_pct is None else orange_pct),
+        'base_red_pct': float(store['warn_red'] if red_pct is None else red_pct),
+        # 旧版扩展兼容字段
+        'small_lt': TIER_SMALL_BUDGET,
+        'small_orange_pct': TIER_SMALL_ORANGE_PCT,
+        'small_red_pct': TIER_SMALL_RED_PCT,
+        'mid_gt': TIER_MID_BUDGET,
+        'mid_orange_left': TIER_MID_ORANGE_LEFT,
+        'mid_red_left': TIER_MID_RED_LEFT,
+        'high_gt': TIER_HIGH_BUDGET,
+        'high_orange_left': TIER_HIGH_ORANGE_LEFT,
+        'high_red_left': TIER_HIGH_RED_LEFT,
+        # 调控支付ROI 预警规则列表（独立规则；扩展用它在页面圈选时判断是否仍达红线）
+        'roi_rules': [dict(r) for r in (store.get('roi_rules') or [])
+                      if isinstance(r, dict) and r.get('enabled', True)],
+    }
+
+
+def _disp_width(s):
+    return sum(2 if ord(ch) > 127 else 1 for ch in s)
+
+
+def rules_brief(orange_pct=None, red_pct=None, rules=None):
+    """规则摘要（主界面 / 全屏提醒脚注用）：只列当前规则（含默认规则），最多两行。
+    参数 orange_pct / red_pct 仅为旧调用兼容保留，不再使用。"""
+    rs = store['rules'] if rules is None else rules
+    parts = [rule_line_short(rl) for rl in (rs or []) if isinstance(rl, dict)]
+    if not parts:
+        out = ('未配置预警规则：当前不会发送任何预警'
+               '（点「＋ 新建规则」添加，或在「规则管理」恢复默认规则）')
+    else:
+        max_w, max_lines = 100, 2
+        lines, cur = [], ''
+        for p in parts:
+            sep = '　｜　' if cur else ''
+            if cur and _disp_width(cur + sep + p) > max_w:
+                lines.append(cur)
+                cur = p
+            else:
+                cur = cur + sep + p
+        if cur:
+            lines.append(cur)
+        if len(lines) > max_lines:
+            kept = lines[:max_lines]
+            tail = '　…共 %d 条规则' % len(parts)
+            while kept[-1] and _disp_width(kept[-1] + tail) > max_w:
+                kept[-1] = kept[-1][:-1]
+            kept[-1] = kept[-1].rstrip('　｜ ') + tail
+            lines = kept
+        out = '\n'.join(lines)
+    try:
+        _rr = [x for x in (store.get('roi_rules') or []) if isinstance(x, dict) and x.get('enabled', True)]
+        if _rr:
+            out += ('\n调控支付ROI 规则：'
+                    + '　｜　'.join(roi_rule_desc(x) for x in _rr[:3])
+                    + (' 等 %d 条' % len(_rr) if len(_rr) > 3 else ''))
+    except Exception:
+        pass
+    return out
+
+
+def ptype_of(row):
+    """该行追投计划的类型：控成本（控成本追投）/ 放量（放量追投）；未识别为空。"""
+    t = str((row or {}).get('ptype') or '')
+    if '控成本' in t:
+        return '控成本'
+    if '放量' in t:
+        return '放量'
+    return ''
+
+
+def ptype_prefix(row):
+    p = ptype_of(row)
+    return ('【%s】' % p) if p else ''
+
+
+def hits_rule_brief(hits):
+    """命中任务的触发规则摘要（运行日志用），例如「预算<200 占比≥50% / 预算>1000 余额<300」。"""
+    tags = []
+    for r in hits or []:
+        t = str((r or {}).get('rule_tag') or '')
+        if t and t not in tags:
+            tags.append(t)
+    return ' / '.join(tags[:4]) + (' 等' if len(tags) > 4 else '')
+
+
+def eval_budget(budget, cost, orange_pct, red_pct, rules=None):
+    """按规则列表评估一条任务，返回
+    (level, tier, kind, orange_line, red_line, pct, balance, rule)。
+    level: 'red' / 'orange' / ''；rule 为命中的规则；未命中任何规则（如默认规则已被删除）→
+    level='' 且 rule=None（不预警）。orange_pct / red_pct 仅保留参数兼容，不再兜底。"""
+    b = float(budget or 0.0)
+    c = float(cost or 0.0)
+    pct = (c / b * 100.0) if b > 0 else 0.0
+    bal = b - c
+    if b <= 0:
+        return '', '', '', 0.0, 0.0, pct, bal, None
+    rule = pick_rule(b, rules)
+    if rule is None:
+        return '', '', '', 0.0, 0.0, pct, bal, None
+    tier = rule.get('id') or 'rule'
+    kind = rule.get('mode') or 'pct'
+    o_line, r_line = float(rule['orange']), float(rule['red'])
+    if kind == 'pct':
+        level = 'red' if pct >= r_line else ('orange' if pct >= o_line else '')
+    else:
+        level = 'red' if bal < r_line else ('orange' if bal < o_line else '')
+    return level, tier, kind, o_line, r_line, pct, bal, rule
+
+
+def _enabled_roi_rules():
+    return [x for x in (store.get('roi_rules') or [])
+            if isinstance(x, dict) and x.get('enabled', True)]
+
+
+def eval_roi_rules(r, roi_rules=None):
+    """按 ROI 规则列表评估一行，返回 (level, tag)。
+    每条规则：min_cost（消耗前提：调控消耗 > min_cost 才判该规则，0 = 不限制）+ kind：
+      · 'value'：调控支付ROI ≤ red → 红；≤ orange → 橙
+      · 'drop' ：调控支付ROI 比上一轮（r['roi_prev']）下降 ≥ red% → 红；≥ orange% → 橙
+    多条规则取更严重的：任一红→红，否则任一橙→橙（tag 收集命中的规则说明）。"""
+    rr = _enabled_roi_rules() if roi_rules is None else roi_rules
+    if not rr:
+        return '', ''
+    rv = r.get('roi')
+    try:
+        rv = float(rv) if rv is not None else None
+    except (TypeError, ValueError):
+        rv = None
+    try:
+        cost = float(r.get('cost') or 0.0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    has_red = False
+    has_orange = False
+    tags = []
+    for x in rr:
+        if not isinstance(x, dict):
+            continue
+        try:
+            mnc = float(x.get('min_cost') or 0.0)
+        except (TypeError, ValueError):
+            mnc = 0.0
+        if mnc > 0 and cost <= mnc:
+            continue                      # 消耗前提不满足：这条规则不判
+        try:
+            o = float(x.get('orange'))
+            rd = float(x.get('red'))
+        except (TypeError, ValueError):
+            continue
+        kind = str(x.get('kind') or 'value')
+        if kind == 'drop':
+            pv = r.get('roi_prev')
+            try:
+                pv = float(pv) if pv is not None else None
+            except (TypeError, ValueError):
+                pv = None
+            if rv is None or pv is None or pv <= 0:
+                continue
+            drop = (pv - rv) / pv * 100.0
+            if drop >= rd:
+                has_red = True
+                tags.append('ROI较上轮↓%g%%' % round(drop, 1))
+            elif drop >= o:
+                has_orange = True
+                tags.append('ROI较上轮↓%g%%' % round(drop, 1))
+        else:
+            if rv is None:
+                continue
+            if rv <= rd:
+                has_red = True
+                tags.append('调控支付ROI≤%g' % rd)
+            elif rv <= o:
+                has_orange = True
+                tags.append('调控支付ROI≤%g' % o)
+    if has_red:
+        return 'red', ' / '.join(dict.fromkeys(tags))
+    if has_orange:
+        return 'orange', ' / '.join(dict.fromkeys(tags))
+    return '', ''
+
+
+def classify(rows, orange_pct, red_pct, rules=None):
+    """按当前规则分级：
+    · 预算档位规则：预算命中某条规则→按该规则（占比或剩余预算）判断；未命中任何规则→不预警；
+    · 调控支付ROI 规则（独立设置，可多条）：按每条规则的消耗前提 + 条件（ROI≤阈值 / 比上一轮下降≥%）判定；
+    两者取更严重的那个：任一红色 → red（全屏）；否则任一橙色 → orange（仅软件内）。"""
+    rs = store['rules'] if rules is None else rules
+    roi_rules_now = _enabled_roi_rules()
+    for r in rows:
+        b = r.get('budget')
+        c = r.get('cost')
+        lvl, tier, kind, o_line, r_line, pct, bal, rule = eval_budget(
+            b, c if c is not None else 0.0, orange_pct, red_pct, rs)
+        if rule is None:
+            tag = ''
+            near_tag = ''
+        else:
+            line = r_line if lvl == 'red' else o_line
+            tag = rule_tag_for(rule, line)
+            near_tag = rule_tag_for(rule, o_line)
+        r['pct'] = round(pct, 2)
+        r['balance'] = round(bal, 2)
+        r['level'] = lvl
+        r['tier'] = tier
+        r['rule_id'] = rule.get('id') if rule else ''
+        r['rule_kind'] = kind
+        r['rule_tag'] = tag
+        r['rule_near_tag'] = near_tag
+        # —— 调控支付ROI 预警（独立规则，不影响预算档位判定）——
+        roi_lvl, roi_tag = eval_roi_rules(r, roi_rules_now)
+        r['roi_level'] = roi_lvl
+        r['roi_tag'] = roi_tag
+        if lvl == 'red' or roi_lvl == 'red':
+            r['level'] = 'red'
+        elif lvl == 'orange' or roi_lvl == 'orange':
+            r['level'] = 'orange'
+        else:
+            r['level'] = ''
+        if r['level']:
+            # 命中：触发规则只列真正命中的那部分（预算命中才写预算标签，ROI 命中才写 ROI 标签）
+            parts = []
+            if lvl:
+                parts.append(tag)
+            if roi_lvl:
+                parts.append(roi_tag)
+            r['rule_tag'] = ' ｜ '.join(p for p in parts if p)
+        # 未命中（level=''）时 rule_tag 保持上面算好的原值（“接近橙色预警线”提示用）
+    red = sorted([r for r in rows if r['level'] == 'red'], key=lambda x: -x['pct'])
+    orange = sorted([r for r in rows if r['level'] == 'orange'], key=lambda x: -x['pct'])
+    return red, orange
+
+
+def near_orange(r, orange_pct, red_pct, rules=None):
+    """该行是否「接近橙色预警线」：返回 (是否接近, 距离比例 0~1，越小越接近)。"""
+    if r.get('level'):
+        return False, 9.0
+    b = float(r.get('budget') or 0.0)
+    if b <= 0:
+        return False, 9.0
+    pct = float(r.get('pct') or 0.0)
+    bal = float(r.get('balance') if r.get('balance') is not None
+                else (b - float(r.get('cost') or 0.0)))
+    rs = store['rules'] if rules is None else rules
+    rule = pick_rule(b, rs)
+    if rule is None:
+        return False, 9.0
+    kind, o_line = (rule.get('mode') or 'pct'), float(rule['orange'])
+    if kind == 'pct':
+        gap = o_line - pct
+        if 0 < gap <= 10.0:
+            return True, gap / 10.0
+        return False, 9.0
+    gap = bal - o_line
+    band = max(100.0, o_line * 0.2)
+    if 0 <= gap < band:
+        return True, gap / band
+    return False, 9.0
+
+
+def process_report(payload):
+    now = time.time()
+    pages = payload.get('pages') or []
+    rows = []
+    errors = []
+    for p in pages:
+        url = p.get('url') or ''
+        m = re.search(r'adId=(\d{10,})', url)
+        plan_id = m.group(1) if m else ''
+        if p.get('error'):
+            errors.append('%s: %s' % (p.get('title') or '千川页面', p['error']))
+        for r in p.get('rows') or []:
+            b, c = num(r.get('budget')), num(r.get('cost'))
+            if b is None or c is None:
+                continue
+            rows.append({
+                'id': r.get('id') or '',
+                'name': (r.get('name') or '').strip(),
+                'budget': b,
+                'cost': c,
+                'pct': round(c / b * 100.0, 2) if b > 0 else 0.0,
+                'balance': round(b - c, 2),
+                'level': '',
+                # 追投方式：控成本（控成本追投）/ 放量（放量追投）；空 = 非追投计划（不预警）
+                'ptype': str(r.get('ptype') or '').strip()[:8],
+                'roi': num(r.get('roi')),      # 调控支付ROI（扩展从「调控支付ROI」列读；没读到为 None）
+                'plan': plan_id,
+                'page': p.get('title') or '',
+            })
+    uniq = {}
+    for r in rows:
+        uniq[r['id'] or r['name']] = r
+    rows = list(uniq.values())
+
+    with lock:
+        orange_pct, red_pct = store['warn_orange'], store['warn_red']
+        rules_now = [dict(x) for x in (store.get('rules') or [])]
+        paused = store['paused']
+        dedup_min = store['dedup_min']
+
+    account = payload.get('account') if isinstance(payload.get('account'), dict) else None
+    has_lives_key = 'lives' in payload
+    lives = payload.get('lives') if isinstance(payload.get('lives'), list) else []
+    bid = str(payload.get('browserId') or '').strip()
+    # 同一个 Chrome 个人资料里可以新建多个标签分组 / 登录多个千川账号：扩展按「户ID + 标签分组」上报 acct
+    # （a:<户ID>|g:<分组名>、a:<户ID>、g:<分组名>），每个直播间单独成一张监控卡；
+    # 不同 Chrome 个人资料各有独立 browserId（键前缀 b:<browserId> 不同）→ 也各自一张卡；旧版扩展不带 acct → 仍按整浏览器一个监控
+    acct = str(payload.get('acct') or '').strip()[:80]
+    group_title = str(payload.get('groupTitle') or '').strip()[:24]
+    aavid0 = str((account or {}).get('aavid') or '').strip()
+    name0 = str((account or {}).get('name') or '').strip()
+    if bid:
+        key = ('b:' + bid + ':' + acct) if acct else ('b:' + bid)
+    elif aavid0:
+        key = 'a:' + aavid0
+    else:
+        key = 'a:' + (name0 or 'default')
+
+    # 「上一轮 ROI」：按任务（id / name）取该直播间上一轮上报的 ROI，供「ROI 比上一轮下降」规则比较
+    with lock:
+        _mp0 = store['monitors'].get(key) or {}
+        _prev_roi = dict(_mp0.get('roi_prev_map') or {})
+    for _r in rows:
+        _pv = _prev_roi.get(_r.get('id') or _r.get('name'))
+        try:
+            _r['roi_prev'] = float(_pv) if _pv is not None else None
+        except (TypeError, ValueError):
+            _r['roi_prev'] = None
+    red_hits, orange_hits = classify(rows, orange_pct, red_pct, rules_now)
+
+    acc_clean = None
+    if account is not None:
+        acc_clean = {
+            'aavid': aavid0, 'name': name0, 'balance': num(account.get('balance')),
+            'daily': str(account.get('daily') or ''), 'mode': str(account.get('mode') or ''),
+        }
+    clean_lives = None
+    if has_lives_key:
+        clean_lives = []
+        for lv in lives[:8]:
+            if not isinstance(lv, dict):
+                continue
+            nm = str(lv.get('name') or '').strip()
+            if not nm:
+                continue
+            if nm in ('收起', '展开', '返回', '刷新', '关闭', '确定', '取消', '更多', '切换',
+                      '全部', '不限', '直播中', '未开播', '已下播', '直播间'):
+                continue   # 页面按钮/筛选文字被误认成直播间名时丢弃，保留原账号标识名
+            clean_lives.append({'name': nm[:40], 'status': str(lv.get('status') or '')[:12],
+                                'roomId': str(lv.get('roomId') or '')})
+        clean_lives = pick_single_live(clean_lives)
+    pages_info = [{
+        'tab_id': p.get('tabId'),
+        'title': str(p.get('title') or '')[:40],
+        'url': str(p.get('url') or '')[:400],
+        'monitor': bool(p.get('monitor')),
+        'detail': bool(p.get('detail')),
+        'has_table': bool(p.get('hasTable')),
+        'has_name': bool(p.get('hasName')),
+        'has_status': bool(p.get('hasStatus')),
+        'tk_active': bool(p.get('tkActive')),
+        'date_end': str(p.get('dateEnd') or '')[:10],
+        'status_filter': str(p.get('statusFilter') or '')[:16],
+        'plan_id': str(((p.get('planInfo') or {}).get('planId')) or '')[:24],
+        'plan_mode': str(((p.get('planInfo') or {}).get('mode')) or '')[:8],
+        'plan_types': p.get('planTypes') if isinstance(p.get('planTypes'), dict) else None,
+        'tou_filter': str(p.get('touFilter') or '')[:16],
+        'rows': len(p.get('rows') or []),
+        'error': str(p.get('error') or '')[:80],
+    } for p in pages[:30]]
+    plans = payload.get('plans') or []
+    auto_note = ''
+    for p in pages:
+        a = p.get('auto')
+        if isinstance(a, dict):
+            if 'dateChanged' not in a and 'filterChanged' not in a:
+                # 旧版扩展（只会把日期切今天）
+                auto_note = ('日期已切到今天' if a.get('changed') else
+                             ('日期已是今天' if a.get('today') else '日期切换未确认'))
+                auto_note += ' · 已点刷新' if a.get('refreshed') else ' · 未找到刷新按钮'
+            else:
+                bits = []
+                if a.get('dateChanged'):
+                    bits.append('日期已切到今天' if a.get('dateOk', a.get('today')) else '日期切换未确认')
+                elif a.get('today'):
+                    bits.append('日期已是今天')
+                else:
+                    bits.append('未找到日期控件')
+                if a.get('filterChanged'):
+                    bits.append('投放状态已切到调控中' if a.get('filterOk') else '投放状态切换未确认')
+                elif a.get('filterOk') or a.get('filter') == '调控中':
+                    bits.append('投放状态已是调控中')
+                elif a.get('filter'):
+                    bits.append('投放状态为%s' % a.get('filter'))
+                else:
+                    bits.append('未找到投放状态筛选')
+                if a.get('touChanged'):
+                    bits.append('追投方式筛选已清空（同时查看控成本/放量）' if a.get('touOk') else '追投方式筛选清空未确认')
+                elif a.get('touFilter'):
+                    bits.append('追投方式筛选为%s' % a.get('touFilter'))
+                if a.get('refreshed'):
+                    bits.append('已点刷新')
+                auto_note = ' · '.join(bits)
+            break
+
+    trigger_red = False
+    focus_red = False        # True=需要自动切浏览器/全屏/圈选；False=仅软件内重复提醒
+    sync_hits = None         # 红色名单减少时，用于原地刷新提醒窗的聚合命中
+    page_action = ''         # '' / 'clear' / 'sync' / 'focus'
+    alert_hits = []
+    close_alert = False
+    orange_log = ''
+    account_log = ''
+    empty_log = ''
+    auto_log = ''
+    ext_log = ''
+    with lock:
+        mons = store['monitors']
+        stale_pruned = prune_stale_runtime(now)
+        # 已被用户删除的账号：忽略其后续上报（浏览器还开着也不会自动冒出来），直到在「添加账号」里恢复
+        if _is_deleted_account(bid, aavid0, acct):
+            if stale_pruned:
+                rebuild_aggregates()
+            return
+        # 旧版扩展按户ID上报的旧条目：升级到带 browserId 后自动并入，避免留下离线重复卡片
+        if bid and aavid0:
+            old = mons.get('a:' + aavid0)
+            if old is not None and not old.get('browser_id'):
+                mons.pop('a:' + aavid0, None)
+        # 旧版「一个浏览器一个监控」的条目（b:<浏览器ID>）：新版按账号分组上报后，由第一个账号把它接管改名，
+        # 保留已保存的户名/直播间标识/暂停状态/个人资料等，不留下重复卡片
+        if bid and acct:
+            legacy = mons.get('b:' + bid)
+            if legacy is not None and not legacy.get('acct'):
+                mons.pop('b:' + bid, None)
+                legacy['key'] = key
+                legacy['acct'] = acct
+                mons[key] = legacy
+        # 扩展 1.10.2 起：同一个 Chrome 个人资料内按「标签分组」区分直播间（命名分组 → acct=g:<分组名>）。
+        # 同一浏览器里旧的按户ID 卡片迁移到新键（避免同一个直播间出现两张卡片）；分组改名后旧键已离线时也迁移。
+        if bid and acct and key not in mons:
+            _mig = None
+            for _k in list(mons.keys()):
+                _m = mons.get(_k)
+                if not _m or _k == key:
+                    continue
+                if str(_m.get('browser_id') or '') != bid:
+                    continue
+                _a = str(_m.get('acct') or '')
+                _ma = str(_m.get('aavid') or '')
+                if aavid0 and (_a == 'a:' + aavid0 or _a == ('a:' + aavid0 + '|g:' + group_title)):
+                    _mig = (_k, _m)
+                    break
+                if group_title and str(_m.get('group_title') or '') == group_title and _a.startswith('a:'):
+                    _mig = (_k, _m)
+                    break
+                if aavid0 and _ma == aavid0 and not mon_is_online(_m, now):
+                    _mig = (_k, _m)
+                    break
+            if _mig:
+                _k, _m = _mig
+                mons.pop(_k, None)
+                _m['key'] = key
+                _m['acct'] = acct
+                mons[key] = _m
+        # 旧版整浏览器条目（没有 acct 的旧记录）记在别的浏览器下：把它的卡片迁过来沿用，避免重复卡片。
+        # 注意：已有 acct 的条目属于另一个 Chrome 个人资料 / 标签分组 = 另一个直播间，不跨个人资料合并。
+        if bid and acct and aavid0 and key not in mons:
+            donor_k = None
+            for _k, _m in mons.items():
+                if _k == key or str(_m.get('aavid') or '') != aavid0:
+                    continue
+                if str(_m.get('browser_id') or '') == bid:
+                    continue
+                if not _m.get('acct'):
+                    donor_k = _k
+                    break
+            if donor_k is not None:
+                donor = mons.pop(donor_k)
+                donor['key'] = key
+                donor['acct'] = acct
+                donor['browser_id'] = bid
+                donor['profile_dir'] = ''      # 换到新浏览器了：个人资料按新浏览器重新识别
+                donor['profile_name'] = ''
+                donor['ext_ver'] = ''
+                mons[key] = donor
+        mon = mons.get(key)
+        mon_new = mon is None
+        if mon is None:
+            mon = new_monitor(key, now)
+            mon['added_ts'] = now
+            mons[key] = mon
+        need_save = mon_new
+        if not mon.get('added_ts'):
+            mon['added_ts'] = now
+            need_save = True
+        mon['browser_id'] = bid
+        if acct and mon.get('acct') != acct:
+            mon['acct'] = acct
+            need_save = True
+        if group_title and mon.get('group_title') != group_title:
+            mon['group_title'] = group_title
+            need_save = True
+        # 每次上报都代表「本轮最新检测结果」：没检测到的字段立即清空，不沿用上一轮的旧值
+        if acc_clean is not None:
+            for f in ('aavid', 'name'):
+                if acc_clean.get(f):
+                    mon[f] = acc_clean[f]
+            mon['daily'] = acc_clean.get('daily') or ''
+            mon['mode'] = acc_clean.get('mode') or ''
+            mon['balance'] = acc_clean.get('balance')
+        else:
+            # 本轮浏览器里没有千川页面：余额/日预算/投放模式未检测到 → 清空（保留户名/户ID作账号标识）
+            mon['balance'] = None
+            mon['daily'] = ''
+            mon['mode'] = ''
+        if clean_lives is not None:
+            mon['lives'] = clean_lives
+            if clean_lives:
+                mon['ident_name'] = clean_lives[0].get('name') or mon.get('ident_name') or ''
+        # 对比上一次上报：命中任务（原红 / 现红）的预算或占比是否变化（用户刚加了预算）
+        prev_rows = {}
+        for _pr in (mon.get('rows') or []):
+            prev_rows[_pr.get('id') or _pr.get('name')] = _pr
+        tracked = set((h.get('id') or h.get('name')) for h in (mon.get('hits') or []))
+        tracked |= set((r.get('id') or r.get('name')) for r in red_hits)
+        vals_changed = []
+        for _r in rows:
+            _k = _r.get('id') or _r.get('name')
+            if _k not in tracked:
+                continue
+            _pr = prev_rows.get(_k)
+            if not _pr:
+                continue
+            if (abs((_pr.get('budget') or 0.0) - _r['budget']) > 0.005 or
+                    abs((_pr.get('pct') or 0.0) - _r['pct']) > 0.05):
+                vals_changed.append({'name': _r.get('name') or _k, 'old': _pr, 'new': _r})
+        mon['rows'] = rows
+        # 本轮各任务的 ROI 留作下一轮的「上一轮数据」（ROI 比上一轮下降 规则用）
+        mon['roi_prev_map'] = {(_r.get('id') or _r.get('name')): _r.get('roi')
+                               for _r in rows if _r.get('roi') is not None}
+        mon['hits'] = red_hits
+        mon['orange'] = orange_hits
+        mon['plans'] = plans
+        mon['tab_count'] = payload.get('tabCount') or len(pages)
+        mon['page_errors'] = errors
+        mon['pages'] = pages_info
+        # 每个账号单独统计：控成本计划 X 条 · 放量计划 Y 条（只数追投计划，按「追投方式」列分类；旧版扩展没有该列时为 None）
+        has_pt = any(isinstance(p.get('plan_types'), dict) for p in pages_info)
+        mon['plan_types'] = _plan_type_counts(pages_info, rows) if has_pt else None
+        # 扩展版本号（扩展 1.9.8+ 在每次上报里带 extVer；旧版扩展不带，保持为空以便识别为旧版）
+        _ev = str(payload.get('extVer') or '').strip()[:20]
+        if _ev:
+            if _ev != (mon.get('ext_ver') or ''):
+                mon['ext_ver'] = _ev
+                mon['ext_ver_ts'] = now
+                _exp = ext_expected_version()
+                ext_log = '%s|扩展版本：%s%s' % (
+                    mon_display(mon) or mon.get('name') or key, _ev,
+                    '' if _ev == _exp else ('（最新版为 %s，可点顶部「⟳ 自动更新扩展」）' % _exp))
+                need_save = True
+            else:
+                mon['ext_ver_ts'] = now
+        mon['last_ts'] = now
+        # 记住这次监控页地址（供「开始监控」自动打开）；优先有任务行的非详情页
+        _mp = [p for p in pages_info if p.get('monitor') and p.get('url')]
+        if _mp:
+            _mp.sort(key=lambda p: ((p.get('rows') or 0) > 0, 0 if not p.get('detail') else 1),
+                     reverse=True)
+            _u, _t = _mp[0].get('url') or '', _mp[0].get('title') or ''
+            if _u and (mon.get('monitor_url') != _u or mon.get('monitor_title') != _t):
+                mon['monitor_url'] = _u
+                mon['monitor_title'] = _t
+                need_save = True
+            if mon.get('open_ts'):
+                mon['open_ts'] = 0
+        _ua = str(payload.get('ua') or '').strip()[:300]
+        if _ua and mon.get('ua') != _ua:
+            mon['ua'] = _ua
+            need_save = True
+        rebuild_aggregates()
+        if stale_pruned and not store['hits']:
+            close_alert = True
+        label = mon_display(mon)
+
+        if ext_log:
+            _lb, _, _msg = ext_log.partition('|')
+            ext_log = '[%s] %s' % (label, _msg)
+
+        if acc_clean is not None:
+            bit = mon.get('balance')
+            note = '%s · 可用余额 %s 元 · 日预算 %s · %s' % (
+                mon.get('name') or '—', ('%.2f' % bit) if bit is not None else '—',
+                mon.get('daily') or '—', mon.get('mode') or '—')
+            if note != mon.get('last_account_note'):
+                mon['last_account_note'] = note
+                account_log = '[%s] 户信息：%s' % (label, note)
+        if not rows:
+            note = describe_pages(pages_info)
+            if note != mon.get('last_empty_note'):
+                mon['last_empty_note'] = note
+                empty_log = '[%s] 未追踪到计划：%s' % (label, note)
+        elif mon.get('last_empty_note'):
+            mon['last_empty_note'] = ''
+        if auto_note and auto_note != mon.get('last_auto_note'):
+            mon['last_auto_note'] = auto_note
+            auto_log = '[%s] 监控页自动处理：%s' % (label, auto_note)
+
+        n_plans = len(plans)
+        n_pages = len(pages)
+        agg_red = len(store['hits'])
+        red_key = '|'.join(sorted(r['id'] or r['name'] for r in red_hits)) if red_hits else ''
+        muted = bool(paused or mon.get('alert_paused') or mon.get('mon_paused'))
+        if not muted:
+            orange_key = '|'.join(sorted(r['id'] or r['name'] for r in orange_hits))
+            if orange_key != mon.get('last_orange_key'):
+                mon['last_orange_key'] = orange_key
+                if orange_hits:
+                    orange_log = ('[%s] 橙色预警 · %d 条任务达到橙色预警线（%s）（仅软件内提示）'
+                                  % (label, len(orange_hits), hits_rule_brief(orange_hits)))
+            if red_hits:
+                last_key = mon.get('last_alert_key') or ''
+                last_parts = set(last_key.split('|')) if last_key else set()
+                cur_parts = set(red_key.split('|'))
+                added = cur_parts - last_parts
+                removed = last_parts - cur_parts
+                due = (not last_key) or (now - (mon.get('last_alert_at') or 0) > dedup_min * 60)
+                if (not last_key) or added:
+                    # 首次变红 / 新任务变红：全屏提醒 + 自动调动所在浏览器
+                    mon['last_alert_at'] = now
+                    mon['last_alert_key'] = red_key
+                    trigger_red = True
+                    focus_red = True
+                    alert_hits = list(store['hits'])
+                elif due:
+                    # 还是那几条任务、到了重复间隔：只重新弹软件内提醒窗，不再抢浏览器窗口/全屏
+                    mon['last_alert_at'] = now
+                    mon['last_alert_key'] = red_key
+                    trigger_red = True
+                    focus_red = False
+                    alert_hits = list(store['hits'])
+                elif removed:
+                    # 只有减少（有人加了预算）：不重新报警，只更新提醒窗与页面横幅
+                    mon['last_alert_key'] = red_key
+                    sync_hits = list(store['hits'])
+                elif vals_changed:
+                    # 还是那几条红任务，但预算/占比刚变了（加了一部分预算）：立刻同步提醒窗与页面
+                    mon['last_alert_key'] = red_key
+                    sync_hits = list(store['hits'])
+            else:
+                if mon.get('last_alert_key'):
+                    mon['last_alert_key'] = ''
+                    mon['last_alert_at'] = 0
+                close_alert = (agg_red == 0)
+        else:
+            orange_log = ''
+            close_alert = (agg_red == 0)   # 暂停期间红色也清空了：同样收起旧的提醒窗
+
+        # 页面圈选 / 顶部横幅与最新名单对齐：红色解除→清除高亮；名单变化→同步；新触发的 focus 后面单独发
+        prev_hl = mon.get('hl_key') or ''
+        if red_key == '':
+            if prev_hl:
+                page_action = 'clear'
+            mon['hl_key'] = ''
+        elif not paused and (focus_red or red_key != prev_hl or vals_changed):
+            page_action = 'focus' if focus_red else 'sync'
+            mon['hl_key'] = red_key
+    alert_hits = list(alert_hits)
+
+    if need_save or acc_clean is not None or clean_lives is not None:
+        save_snapshot()
+
+    if account_log:
+        log(account_log)
+    if ext_log:
+        log(ext_log)
+    ui_queue.put(('update', None))
+    log('[%s] 上报 · %d 标签 / %d 任务 / %d 计划 / 橙 %d · 红 %d'
+        % (label, n_pages, len(rows), n_plans, len(orange_hits), len(red_hits)))
+    if empty_log:
+        log(empty_log)
+    if auto_log:
+        log(auto_log)
+    opened = payload.get('opened') or []
+    if opened:
+        log('[%s] 自动补开后台标签：%s' % (label, ', '.join(opened)))
+    for e in errors[:3]:
+        log('[%s] 页面读取异常：%s' % (label, e))
+    if pages and not rows and not errors:
+        log('[%s] 提示：未读到调控表格，请确认至少一个千川标签停在「调控」页' % label)
+
+    if vals_changed:
+        for _ch in vals_changed[:3]:
+            try:
+                _o, _n = _ch['old'], _ch['new']
+                log('[%s] 检测到预算变化：%s 占比 %.2f%% → %.2f%% · 余额 %.2f 元'
+                    % (label, str(_ch['name'])[:20], _o.get('pct') or 0.0, _n.get('pct') or 0.0,
+                       _n.get('balance') or 0.0))
+            except Exception:
+                pass
+    if close_alert:
+        ui_queue.put(('close_alert', None))
+    if sync_hits is not None:
+        ui_queue.put(('sync_alert', sync_hits))
+    # 红色名单减少 / 解除：通知该浏览器清高亮或同步横幅（不抢窗口；红色解除时即使暂停预警也清掉旧标记）
+    if page_action == 'clear':
+        try:
+            c2 = enqueue_clear(mon.get('browser_id') or '', key)
+            log('[%s] 红色预警已解除：已清除页面高亮标记 · 指令 #%d' % (label, c2['seq']))
+        except Exception as e:
+            log('清除页面高亮失败：%s' % e)
+    elif page_action == 'sync':
+        try:
+            mon_hits = [r for r in store['hits'] if r.get('monitor') == key]
+            c2 = enqueue_sync(mon.get('browser_id') or '', key, hits=mon_hits,
+                              red_pct=red_pct, orange_pct=orange_pct)
+            log('[%s] 已同步页面高亮与提醒窗（%d 条红任务）· 指令 #%d'
+                % (label, len(red_hits), c2['seq']))
+        except Exception as e:
+            log('同步页面高亮失败：%s' % e)
+
+    if paused:
+        return
+    if orange_log:
+        log(orange_log)
+    if not trigger_red:
+        return
+    ui_queue.put(('alert', alert_hits))
+    log('[%s] 触发全屏红色预警 · %d 条任务达到红色预警线（%s）%s'
+        % (label, len(red_hits), hits_rule_brief(red_hits),
+           '' if focus_red else '（重复提醒：不再切浏览器）'))
+    if not focus_red:
+        return
+    # 预警触发即自动调动命中任务所在的浏览器：窗口置前 → 切到专门看调控的页面 → 保持最大化 → 圈选命中任务
+    try:
+        row0 = red_hits[0]
+        label2 = row0.get('name') or row0.get('id') or '命中任务'
+        cmd = enqueue_command(row0, action='focus', maximized=True)
+        log('[%s] 自动调动浏览器：切到调控页面并保持最大化 · 指令 #%d（%s）' % (label, cmd['seq'], label2))
+        threading.Thread(target=_auto_focus_browser, args=(cmd['seq'], label2), daemon=True).start()
+    except Exception as e:
+        log('自动调动浏览器失败：%s' % e)
+
+
+
+def process_hello(payload):
+    """扩展启动 / 重载 / 手动刷新后先报一次版本号（轻量，不触发采集），软件立刻知道该浏览器扩展的版本。
+    同一个浏览器可能有多个账号卡片：该浏览器下所有账号的版本号一起更新。"""
+    bid = str(payload.get('browserId') or '').strip()
+    ev = str(payload.get('extVer') or '').strip()[:20]
+    if not bid or not ev:
+        return
+    now = time.time()
+    changed = []
+    with lock:
+        for m in store['monitors'].values():
+            if str(m.get('browser_id') or '') != bid:
+                continue
+            old = str(m.get('ext_ver') or '')
+            m['ext_ver'] = ev
+            m['ext_ver_ts'] = now
+            if old != ev:
+                changed.append(mon_display(m) or m.get('name') or bid)
+        exp = ext_expected_version()
+    if not changed:
+        return
+    log('[%s] 扩展版本：%s%s' % ('、'.join(changed), ev,
+                                '' if ev == exp else '（最新版为 %s，可点顶部「⟳ 自动更新扩展」）' % exp))
+    try:
+        ui_queue.put(('update', None))
+    except Exception:
+        pass
+
+
+# ── 旧版扩展引导：为对应浏览器打开 chrome://extensions ──────────────────────
+# Chrome 命令行不能直接传 chrome:// 地址（会变成空白新标签页），所以先用本地 http 页把
+# 该账号对应个人资料的浏览器窗口调到前台，再模拟 Ctrl+L 输入 chrome://extensions/ 回车。
+
+class _KBDINPUT(ctypes.Structure):
+    _fields_ = [('wVk', wt.WORD), ('wScan', wt.WORD), ('dwFlags', wt.DWORD),
+                ('time', wt.DWORD), ('dwExtraInfo', ctypes.c_size_t)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [('dx', wt.LONG), ('dy', wt.LONG), ('mouseData', wt.DWORD),
+                ('dwFlags', wt.DWORD), ('time', wt.DWORD), ('dwExtraInfo', ctypes.c_size_t)]
+
+
+class _HARDINPUT(ctypes.Structure):
+    _fields_ = [('uMsg', wt.DWORD), ('wParamL', wt.WORD), ('wParamH', wt.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [('ki', _KBDINPUT), ('mi', _MOUSEINPUT), ('hi', _HARDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [('type', wt.DWORD), ('u', _INPUTUNION)]
+
+
+def _send_key_inputs(items):
+    try:
+        n = len(items)
+        arr = (_INPUT * n)(*items)
+        ctypes.windll.user32.SendInput(n, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+    except Exception:
+        pass
+
+
+def _kbd_vk(vk, up=False):
+    x = _INPUT()
+    x.type = 1
+    x.u.ki = _KBDINPUT(wVk=vk, wScan=0, dwFlags=0x0002 if up else 0, time=0, dwExtraInfo=0)
+    return x
+
+
+def _kbd_uni(ch, up=False):
+    x = _INPUT()
+    x.type = 1
+    x.u.ki = _KBDINPUT(wVk=0, wScan=ord(ch), dwFlags=0x0004 | (0x0002 if up else 0), time=0, dwExtraInfo=0)
+    return x
+
+
+def _fg_is_browser():
+    """当前前台窗口是不是浏览器（Chrome / Edge / Brave）。"""
+    if os.name != 'nt':
+        return False
+    try:
+        u = ctypes.windll.user32
+        h = u.GetForegroundWindow()
+        cls = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(h, cls, 64)
+        if 'Chrome_WidgetWin' not in cls.value:
+            return False
+        pid = wt.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        k = ctypes.windll.kernel32
+        hp = k.OpenProcess(0x1000, False, pid.value)
+        if not hp:
+            return True
+        buf = ctypes.create_unicode_buffer(1024)
+        sz = wt.DWORD(1024)
+        ok = k.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(sz))
+        k.CloseHandle(hp)
+        if not ok:
+            return True
+        nm = os.path.basename(buf.value).lower()
+        return ('chrome' in nm) or ('msedge' in nm) or ('brave' in nm)
+    except Exception:
+        return False
+
+
+def _nav_fg_to_extensions():
+    """给当前前台浏览器标签输入 chrome://extensions/ 并回车。"""
+    _send_key_inputs([_kbd_vk(0x11), _kbd_vk(0x4C), _kbd_vk(0x4C, True), _kbd_vk(0x11, True)])
+    time.sleep(0.35)
+    for ch in 'chrome://extensions/':
+        _send_key_inputs([_kbd_uni(ch), _kbd_uni(ch, True)])
+        time.sleep(0.012)
+    time.sleep(0.4)
+    _send_key_inputs([_kbd_vk(0x0D), _kbd_vk(0x0D, True)])
+
+
+def _ext_page_worker(items):
+    """逐个旧版浏览器：打开本地 health 页（把对应个人资料窗口调到前台）→ 地址栏输入
+    chrome://extensions/ 回车，用户只需点一下本扩展卡片上的刷新图标（↻）。"""
+    for it in items:
+        nm = it.get('label') or ''
+        try:
+            ok, info = open_url_in_browser('http://127.0.0.1:%d/health' % PORT,
+                                           it.get('ua') or '', it.get('bid') or '')
+        except Exception as e:
+            ok, info = False, str(e)
+        if not ok:
+            log('  → 请到「%s」对应浏览器打开 chrome://extensions，点本扩展卡片上的刷新图标（↻）' % nm)
+            continue
+        time.sleep(2.0)
+        if not _fg_is_browser():
+            log('  → 已为「%s」调出浏览器窗口，但没抢到前台；请手动在该浏览器打开 chrome://extensions 点本扩展的刷新图标（↻）' % nm)
+            continue
+        try:
+            _nav_fg_to_extensions()
+            log('  → 已为「%s」打开扩展管理页（%s）：请点「千川调控预算监控」卡片上的刷新图标（↻）一次即可' % (nm, info))
+        except Exception as e:
+            log('  → 请到「%s」对应浏览器打开 chrome://extensions 点刷新图标（↻）（%s）' % (nm, e))
+        time.sleep(1.4)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path == '/health':
+            body = json.dumps({'ok': True, 'last_ts': store['last_ts']}).encode()
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif urlparse(self.path).path == '/state':
+            with lock:
+                data = {
+                    'rows': list(store['rows']),
+                    'hits': list(store['hits']),
+                    'orange': list(store['orange']),
+                    'plans': list(store['plans']),
+                    'pages': [p for m in store['monitors'].values() for p in (m.get('pages') or [])],
+                    'monitors': [{
+                        'key': k,
+                        'browser_id': m.get('browser_id') or '',
+                        'acct': m.get('acct') or '',
+                        'group_title': m.get('group_title') or '',
+                        'live': live_label(m),
+                        'name': m.get('name') or '',
+                        'aavid': m.get('aavid') or '',
+                        'balance': m.get('balance'),
+                        'daily': m.get('daily') or '',
+                        'mode': m.get('mode') or '',
+                        'lives': list(m.get('lives') or []),
+                        'rows': len(m.get('rows') or []),
+                        'orange': len(m.get('orange') or []),
+                        'red': len(m.get('hits') or []),
+                        'plans': len(m.get('plans') or []),
+                        'plan_types': (dict(m.get('plan_types')) if isinstance(m.get('plan_types'), dict) else None),
+                        'tabs': m.get('tab_count') or 0,
+                        'last_ts': m.get('last_ts') or 0,
+                        'hl_key': m.get('hl_key') or '',
+                        'alert_key': m.get('last_alert_key') or '',
+                        'monitor_url': m.get('monitor_url') or '',
+                        'online': mon_is_online(m),
+                        'has_monitor_page': mon_has_monitor_page(m),
+                        'opening': bool(m.get('open_ts') and time.time() - float(m.get('open_ts') or 0) < 30),
+                        'ext_ver': m.get('ext_ver') or '',
+                        'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                        'saved': True,
+                    } for k, m in store['monitors'].items()],
+                    'deleted': [{'id': d.get('id') or '', 'name': d.get('name') or '',
+                                 'aavid': d.get('aavid') or '',
+                                 'acct': d.get('acct') or '',
+                                 'browser_id': d.get('browser_id') or '',
+                                 'monitor_key': d.get('monitor_key') or '',
+                                 'monitor_url': d.get('monitor_url') or '',
+                                 'ts': d.get('ts') or 0}
+                                for d in (store.get('deleted') or [])],
+                    'tab_count': store['tab_count'],
+                    'last_ts': store['last_ts'],
+                    'warn_orange': store['warn_orange'],
+                    'warn_red': store['warn_red'],
+                    'rules': rule_payload(),
+                    'rules_brief': rules_brief(),
+                    'dedup_min': store['dedup_min'],
+                    'paused': store['paused'],
+                    'empty_note': '; '.join(
+                        '%s：%s' % (mon_display(m), m.get('last_empty_note'))
+                        for m in store['monitors'].values() if m.get('last_empty_note')),
+                }
+            body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == '/demo':
+            ui_queue.put(('demo', None))
+            self.send_response(200)
+            self._cors()
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+        elif self.path == '/update_ext':
+            # 本机调试/自检入口：等同点击顶部「⟳ 自动更新扩展」按钮
+            ui_queue.put(('auto_update_ext', None))
+            self.send_response(200)
+            self._cors()
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+        elif urlparse(self.path).path == '/command':
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                since = int(q.get('since', ['0'])[0])
+            except ValueError:
+                since = 0
+            with lock:
+                cmds = [c for c in store['commands'] if c['seq'] > since]
+                seq = store['cmd_seq']
+            body = json.dumps({'ok': True, 'seq': seq, 'commands': cmds}).encode('utf-8')
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif urlparse(self.path).path == '/focus':
+            # 外部/测试触发入口：/focus?name=xxx&id=xxx&plan=xxx
+            q = parse_qs(urlparse(self.path).query)
+            with lock:
+                hits = list(store['hits'])
+                rows = list(store['rows'])
+            row = None
+            rid = (q.get('id') or [''])[0]
+            name = (q.get('name') or [''])[0]
+            if rid or name:
+                row = next((r for r in hits + rows
+                            if (rid and r['id'] == rid) or (name and r['name'] == name)), None)
+            if row is None:
+                row = hits[0] if hits else (rows[0] if rows else {
+                    'id': rid, 'name': name, 'plan': (q.get('plan') or [''])[0],
+                    'budget': 0, 'cost': 0, 'balance': 0})
+            cmd = enqueue_command(row)
+            focus_chrome()
+            body = json.dumps({'ok': True, 'command': cmd}).encode('utf-8')
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+
+    def do_POST(self):
+        if self.path == '/round':
+            # 扩展每轮开始（先 F5 刷新再采集）时发来的轻量心跳
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(n).decode('utf-8') or '{}')
+            except Exception:
+                payload = {}
+            try:
+                process_round(payload)
+            except Exception:
+                pass
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+        if self.path == '/hello':
+            # 扩展启动/重载/手动刷新后上报版本号（轻量，不采集页面）
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(n).decode('utf-8') or '{}')
+            except Exception:
+                payload = {}
+            try:
+                process_hello(payload)
+            except Exception:
+                pass
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+        if self.path == '/ack':
+            # 扩展回报：已切到千川所在窗口/标签，并完成（或未能完成）任务行圈选
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(n).decode('utf-8') or '{}')
+            except Exception:
+                payload = {}
+            seq = payload.get('seq')
+            with lock:
+                if seq is not None:
+                    store['acks'][str(seq)] = payload
+                    store['acks'] = {k: v for k, v in store['acks'].items()
+                                     if time.time() - (v.get('ts') or 0) / 1000.0 < 600}
+            name = payload.get('name') or ''
+            title = payload.get('title') or ''
+            if payload.get('action') == 'open':
+                if payload.get('opened'):
+                    log('扩展已打开监控页：%s%s' % (name or title or '调控页',
+                        '（浏览器已最大化）' if payload.get('maximized') else ''))
+                else:
+                    log('扩展打开监控页失败：%s（%s）'
+                        % (name or '', payload.get('reason') or payload.get('title') or '未知原因'))
+            elif payload.get('focused'):
+                log('扩展已定位并圈选：%s%s' % (name or title or '目标任务',
+                    '（浏览器已最大化）' if payload.get('maximized') else
+                    '（注意：浏览器当前是 %s 状态，不是最大化；如未最大化请把扩展刷新到最新版）' % (payload.get('winState') or '窗口')))
+            elif payload.get('reason') == 'opening':
+                log('扩展正在打开千川标签：%s' % (name or ''))
+            elif payload.get('reason') == 'not-found':
+                log('扩展已切到千川（%s），但列表里没圈到任务行：%s —— 可能不在「调控」当前页，可在页面顶部横幅点任务名切换'
+                    % (title[:24], name))
+            elif payload.get('reason') == 'no-monitor-tab':
+                log('扩展没找到调控页面：请先在 Chrome 打开千川「投放管理 → 调控」页再点；其他素材/详情页不会被自动切换')
+            elif payload.get('reason') == 'inject-failed':
+                log('扩展无法在千川页面运行脚本：请到 chrome://extensions 点扩展的刷新图标，再刷新千川页面')
+            elif payload.get('reason') == 'create-failed':
+                log('扩展打开千川标签失败：%s' % title)
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+        if self.path != '/report':
+            self.send_response(404); self.end_headers(); return
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            payload = json.loads(self.rfile.read(n).decode('utf-8'))
+            process_report(payload)
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+        except Exception as e:
+            log('上报解析失败：%s' % e)
+            self.send_response(400)
+            self._cors()
+            self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def serve():
+    srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+    srv.daemon_threads = True
+    log('本机服务已启动 · 127.0.0.1:%d' % PORT)
+    srv.serve_forever()
+
+
+# ── 基础组件 ──────────────────────────────────────────────
+class Card(tk.Frame):
+    """圆角卡片：Canvas 画背景，body 作为内容父容器"""
+    def __init__(self, master, radius=14, fill=SURFACE, pad=18, height=None, **kw):
+        super().__init__(master, bg=BG, **kw)
+        if height:
+            self.configure(height=height)
+            self.pack_propagate(False)
+        self.radius, self.fill, self.pad = radius, fill, pad
+        self.cv = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0)
+        self.cv.pack(fill='both', expand=True)
+        self.body = tk.Frame(self.cv, bg=fill)
+        self._win = self.cv.create_window(pad, pad, window=self.body, anchor='nw')
+        self.cv.bind('<Configure>', self._draw)
+
+    def _draw(self, _=None):
+        w, h = self.cv.winfo_width(), self.cv.winfo_height()
+        if w < 2 or h < 2:
+            return
+        self.cv.delete('bg')
+        r = min(self.radius, w // 2, h // 2)
+        x1 = y1 = 0; x2 = w; y2 = h
+        opt = dict(fill=self.fill, outline='', tags='bg')
+        self.cv.create_rectangle(x1 + r, y1, x2 - r, y2, **opt)
+        self.cv.create_rectangle(x1, y1 + r, x2, y2 - r, **opt)
+        for ox, oy in ((x1, y1), (x2 - 2 * r, y1), (x1, y2 - 2 * r), (x2 - 2 * r, y2 - 2 * r)):
+            self.cv.create_oval(ox, oy, ox + 2 * r, oy + 2 * r, **opt)
+        self.cv.coords(self._win, self.pad, self.pad)
+        self.cv.itemconfig(self._win, width=max(1, w - 2 * self.pad), height=max(1, h - 2 * self.pad))
+
+
+class Btn(tk.Label):
+    """扁平按钮，带轻微 hover"""
+    def __init__(self, master, text, command, primary=False, width=None, **kw):
+        bg = ACCENT if primary else SURFACE2
+        fg = '#FFFFFF' if primary else TEXT
+        hover = '#F26065' if primary else '#E7EBF0'
+        super().__init__(master, text=text, font=(F_UI, 10), bg=bg, fg=fg,
+                         padx=18, pady=8, cursor='hand2', width=width,
+                         highlightbackground=LINE, highlightthickness=0 if primary else 1, **kw)
+        self._bg, self._hover, self._cmd = bg, hover, command
+        self.bind('<Button-1>', lambda e: self._cmd())
+        self.bind('<Enter>', lambda e: self.configure(bg=self._hover))
+        self.bind('<Leave>', lambda e: self.configure(bg=self._bg))
+
+
+def hairline(master, color=LINE, height=1):
+    f = tk.Frame(master, bg=color, height=height)
+    return f
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [('cx', ctypes.c_long), ('cy', ctypes.c_long)]
+
+
+class _BLEND(ctypes.Structure):
+    _fields_ = [('BlendOp', ctypes.c_ubyte), ('BlendFlags', ctypes.c_ubyte),
+                ('SourceConstantAlpha', ctypes.c_ubyte), ('AlphaFormat', ctypes.c_ubyte)]
+
+
+class _BMIH(ctypes.Structure):
+    _fields_ = [('biSize', ctypes.c_uint32), ('biWidth', ctypes.c_long), ('biHeight', ctypes.c_long),
+                ('biPlanes', ctypes.c_uint16), ('biBitCount', ctypes.c_uint16),
+                ('biCompression', ctypes.c_uint32), ('biSizeImage', ctypes.c_uint32),
+                ('biXPelsPerMeter', ctypes.c_long), ('biYPelsPerMeter', ctypes.c_long),
+                ('biClrUsed', ctypes.c_uint32), ('biClrImportant', ctypes.c_uint32)]
+
+
+class _BMI(ctypes.Structure):
+    _fields_ = [('bmiHeader', _BMIH), ('bmiColors', ctypes.c_uint32 * 3)]
+
+
+class AlertWindow:
+    """透明外圈预警 —— 逐像素 alpha 分层窗口（UpdateLayeredWindow）：
+    屏幕四周一圈纯红霓虹发光边框，带平滑渐变光晕（内亮外渐隐），
+    中间完全透明、鼠标可穿透；闪烁为同色红的柔和呼吸。"""
+
+    BAND = 120     # 发光带总宽度：自屏幕边缘向内的最大扩散距离（像素）
+    CORE = 6       # 核心亮线中心位置（px）
+
+    # ── 光晕查找表：每个距离 d 对应 (alpha, 预乘后 BGRA 字节) ──
+    _TAB = None
+
+    @classmethod
+    def _table(cls):
+        if cls._TAB is not None:
+            return cls._TAB
+        tab = []
+        for d in range(cls.BAND):
+            sharp = math.exp(-((d - cls.CORE) / 9.0) ** 2)     # 细亮线
+            wide = math.exp(-((d - cls.CORE) / 36.0) ** 2)     # 宽光晕
+            a = min(1.0, 0.92 * wide + 0.70 * sharp)
+            ai = int(round(a * 255))
+            w = min(1.0, max(0.0, (d - cls.CORE) / 70.0))
+            # 核心偏亮橙红 → 外围深红
+            r = int(round(255 + (196 - 255) * w))
+            g = int(round(96 + (16 - 96) * w))
+            b = int(round(86 + (26 - 86) * w))
+            pm = bytes(((b * ai) // 255, (g * ai) // 255, (r * ai) // 255, ai))
+            tab.append((ai, pm))
+        cls._TAB = tab
+        return tab
+
+    @classmethod
+    def _build_glow(cls, w, h):
+        """生成整屏 BGRA 预乘缓冲：四条边按距离取光晕表，取四边最大者。"""
+        tab = cls._table()
+        B = cls.BAND
+        zero = b'\x00\x00\x00\x00'
+        buf = bytearray(w * h * 4)
+        stride = w * 4
+        for y in range(h):
+            dt = y if y < B else -1
+            db = (h - 1 - y) if (h - 1 - y) < B else -1
+            if dt >= 0 and (db < 0 or tab[dt][0] >= tab[db][0]):
+                vd, va = dt, tab[dt][0]
+            elif db >= 0:
+                vd, va = db, tab[db][0]
+            else:
+                vd, va = -1, 0
+            ro = y * stride
+            if vd >= 0:
+                pv = tab[vd][1]
+                buf[ro + B * 4: ro + (w - B) * 4] = pv * (w - 2 * B)
+            else:
+                pv = zero
+            for x in range(B):
+                p = tab[x][1] if tab[x][0] >= va else pv
+                i = ro + x * 4
+                buf[i:i + 4] = p
+                j = ro + (w - 1 - x) * 4
+                buf[j:j + 4] = p
+        return bytes(buf)
+
+    def __init__(self, app, hits, red_pct):
+        self.app = app
+        self.hits = hits
+        self.red_pct = red_pct
+        self._closed = False
+        self._memdc = None
+        self._hbitmap = None
+        self._alpha_level = 255
+        self._t = 0.0
+
+        u = ctypes.windll.user32
+        sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        self._sw, self._sh = sw, sh
+
+        # ① 发光外圈窗口：无边框置顶铺满屏幕，然后用分层窗口承载带 alpha 的光晕图
+        self.w = tk.Toplevel(app)
+        apply_icon(self.w)
+        self.w.overrideredirect(True)
+        self.w.attributes('-topmost', True)
+        self.w.geometry('%dx%d+0+0' % (sw, sh))
+        self.w.configure(bg='#000000')
+        self.w.update_idletasks()
+        self._hwnd = u.GetAncestor(self.w.winfo_id(), 2)
+        self._init_ring()
+        self.w.bind('<Escape>', lambda e: self.close())
+
+        # ② 顶部提示条（独立小窗，可点关闭）
+        self._build_tip()
+
+        self._pulse()
+        if winsound:
+            try:
+                winsound.MessageBeep(winsound.MB_ICONHAND)
+            except Exception:
+                pass
+
+    def _init_ring(self):
+        u = ctypes.windll.user32
+        g = ctypes.windll.gdi32
+        self._u, self._g = u, g
+
+        u.GetWindowLongW.restype = ctypes.c_long
+        ex = u.GetWindowLongW(self._hwnd, -20)
+        # WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+        # WS_EX_TRANSPARENT：鼠标穿透 —— 红色光晕照常显示，但点击屏幕边缘会落到原本的窗口上；
+        # WS_EX_NOACTIVATE：点击/弹出时不影响焦点；去掉 WS_EX_APPWINDOW 避免出现在任务栏/Alt-Tab
+        ex = (ex | 0x00080000 | 0x00000080 | 0x00000020 | 0x08000000) & ~0x00040000
+        u.SetWindowLongW(self._hwnd, -20, ex)
+
+        u.UpdateLayeredWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                          ctypes.POINTER(_POINT), ctypes.POINTER(_SIZE),
+                                          ctypes.c_void_p, ctypes.POINTER(_POINT),
+                                          ctypes.c_uint32, ctypes.POINTER(_BLEND), ctypes.c_uint32]
+        u.UpdateLayeredWindow.restype = ctypes.c_int
+        g.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.POINTER(_BMI), ctypes.c_uint32,
+                                       ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint32]
+        g.CreateDIBSection.restype = ctypes.c_void_p
+        g.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        g.CreateCompatibleDC.restype = ctypes.c_void_p
+        g.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        g.SelectObject.restype = ctypes.c_void_p
+        g.DeleteObject.argtypes = [ctypes.c_void_p]
+        g.DeleteDC.argtypes = [ctypes.c_void_p]
+        u.GetDC.argtypes = [ctypes.c_void_p]
+        u.GetDC.restype = ctypes.c_void_p
+        u.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+        W, H = self._sw, self._sh
+        hscreen = u.GetDC(0)
+        self._memdc = g.CreateCompatibleDC(hscreen)
+        bmi = _BMI()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BMIH)
+        bmi.bmiHeader.biWidth = W
+        bmi.bmiHeader.biHeight = -H          # top-down
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0      # BI_RGB
+        bits = ctypes.c_void_p()
+        self._hbitmap = g.CreateDIBSection(self._memdc, ctypes.byref(bmi), 0,
+                                           ctypes.byref(bits), None, 0)
+        u.ReleaseDC(0, hscreen)
+        if not self._hbitmap or not bits.value:
+            return
+        g.SelectObject(self._memdc, self._hbitmap)
+        buf = self._build_glow(W, H)
+        ctypes.memmove(bits.value, buf, len(buf))
+        self._push()
+
+    def _push(self):
+        if not self._memdc:
+            return
+        try:
+            pt_dst = _POINT(0, 0)
+            sz = _SIZE(self._sw, self._sh)
+            pt_src = _POINT(0, 0)
+            blend = _BLEND(0, 0, self._alpha_level, 1)   # AC_SRC_OVER / AC_SRC_ALPHA
+            self._u.UpdateLayeredWindow(self._hwnd, None, ctypes.byref(pt_dst), ctypes.byref(sz),
+                                        self._memdc, ctypes.byref(pt_src), 0,
+                                        ctypes.byref(blend), 2)   # ULW_ALPHA
+        except Exception:
+            pass
+
+    def _pulse(self):
+        """同色红柔和呼吸：只改整体 alpha 系数，不换色"""
+        if self._closed or not self.w.winfo_exists():
+            return
+        self._t += 0.085
+        val = 0.74 + 0.26 * (0.5 + 0.5 * math.sin(self._t))
+        self._alpha_level = max(0, min(255, int(val * 255)))
+        self._push()
+        try:
+            self.w.after(60, self._pulse)
+        except tk.TclError:
+            pass
+
+    def _build_tip(self):
+        hits = self.hits or []
+        n = len(hits)
+        rows = hits[:5]
+        extra = n - len(rows)
+        W = min(self._sw - 160, 980)
+        th = 52 + len(rows) * 40 + (26 if extra > 0 else 0) + 10 + 50   # + 底部两行规则脚注
+        tx = (self._sw - W) // 2
+        ty = self.BAND - 16
+        self.tip = tk.Toplevel(self.app)
+        self.tip.overrideredirect(True)
+        self.tip.attributes('-topmost', True)
+        self.tip.geometry('%dx%d+%d+%d' % (W, th, tx, ty))
+        self.tip.configure(bg='#C81E28')
+
+        # 标题行
+        head = tk.Frame(self.tip, bg='#C81E28')
+        head.pack(fill='x', padx=18, pady=(10, 8))
+        tk.Label(head, text='● 预算预警', font=(F_UI, 12, 'bold'),
+                 fg='#FFFFFF', bg='#C81E28').pack(side='left')
+        tk.Label(head, text='  %d 条任务达到红色预警线，点「去改预算」直接定位：' % n,
+                 font=(F_UI, 10), fg='#FFD9DA', bg='#C81E28').pack(side='left')
+        close = tk.Label(head, text=' 关闭 ✕ ', font=(F_UI, 9, 'bold'),
+                         fg='#C81E28', bg='#FFFFFF', cursor='hand2')
+        close.pack(side='right')
+        close.bind('<Button-1>', lambda e: self.close())
+
+        # 命中计划清单：直播间 + 名称 + 触发规则 + 已用占比 + 余额 + 去改预算
+        for h in rows:
+            r = tk.Frame(self.tip, bg='#B01821', height=34)
+            r.pack(fill='x', padx=14, pady=(0, 6))
+            r.pack_propagate(False)
+            room = str(h.get('live') or h.get('account') or '').strip()
+            if room:
+                if len(room) > 9:
+                    room = room[:8] + '…'
+                tk.Label(r, text=' ' + room + ' ', font=(F_UI, 8, 'bold'), fg='#B01821',
+                         bg='#FFE1E2', padx=4, pady=1).pack(side='left', padx=(10, 6))
+            pt = ptype_of(h)
+            if pt:
+                if pt == '控成本':
+                    pt_fg, pt_bg = '#7A3B00', '#FFE27A'
+                else:
+                    pt_fg, pt_bg = '#0B4A8F', '#CFE8FF'
+                tk.Label(r, text=' ' + pt + '追投 ', font=(F_UI, 8, 'bold'), fg=pt_fg,
+                         bg=pt_bg, padx=3, pady=1).pack(side='left', padx=(0, 5))
+            name = str(h.get('name') or h.get('id') or '未命名')
+            if len(name) > 13:
+                name = name[:12] + '…'
+            tk.Label(r, text=name, font=(F_UI, 10), fg='#FFFFFF', bg='#B01821',
+                     anchor='w').pack(side='left', padx=(0, 8))
+            go = tk.Label(r, text=' 去改预算 → ', font=(F_UI, 9, 'bold'), fg='#C81E28',
+                          bg='#FFFFFF', cursor='hand2')
+            go.pack(side='right', padx=(8, 8), pady=5)
+            go.bind('<Button-1>', lambda e, hit=h: self.app.jump_and_mark(hit, alert=self))
+            bal = h.get('balance')
+            tk.Label(r, text='余额 %s 元' % ('%.2f' % float(bal) if bal is not None else '—'),
+                     font=(F_UI, 9), fg='#FFD9DA', bg='#B01821').pack(side='right', padx=(4, 10))
+            pct = h.get('pct')
+            tk.Label(r, text=('已用 %.1f%%' % float(pct)) if pct is not None else '—',
+                     font=(F_UI, 10, 'bold'), fg='#FFE27A', bg='#B01821').pack(side='right', padx=(4, 12))
+            rv = h.get('roi')
+            if rv is not None:
+                try:
+                    tk.Label(r, text=('ROI %.2f' % float(rv)), font=(F_UI, 9, 'bold'),
+                             fg='#FFD9DA', bg='#B01821').pack(side='right', padx=(4, 8))
+                except (TypeError, ValueError):
+                    pass
+            tag = str(h.get('rule_tag') or '')
+            if tag:
+                tk.Label(r, text=tag, font=(F_UI, 8), fg='#FFD9DA', bg='#B01821').pack(side='right', padx=(4, 6))
+
+        if extra > 0:
+            tk.Label(self.tip, text='另有 %d 条命中任务，见主面板列表' % extra,
+                     font=(F_UI, 9), fg='#FFD9DA', bg='#C81E28').pack(anchor='w', padx=22, pady=(0, 6))
+        # 规则脚注：命中依据的档位规则一目了然（两行，确保不截断）
+        tk.Label(self.tip, text=rules_brief(), font=(F_UI, 8), fg='#FFD9DA',
+                 bg='#C81E28', anchor='w', justify='left').pack(fill='x', padx=20, pady=(2, 0))
+        self.tip.bind('<Escape>', lambda e: self.close())
+
+    def update_hits(self, hits, red_pct=None):
+        """红色名单变少时原地重建顶部提醒条（外圈光晕保持不动，不重新响铃）。"""
+        if self._closed:
+            return
+        hits = list(hits or [])
+        if not hits:
+            self.close()
+            return
+        self.hits = hits
+        if red_pct is not None:
+            self.red_pct = red_pct
+        try:
+            if getattr(self, 'tip', None) is not None and self.tip.winfo_exists():
+                self.tip.destroy()
+        except tk.TclError:
+            pass
+        self._build_tip()
+
+    def close(self):
+        self._closed = True
+        for win in (getattr(self, 'tip', None), getattr(self, 'w', None)):
+            try:
+                if win is not None and win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+        try:
+            if self._hbitmap:
+                self._g.DeleteObject(self._hbitmap)
+                self._hbitmap = None
+            if self._memdc:
+                self._g.DeleteDC(self._memdc)
+                self._memdc = None
+        except Exception:
+            pass
+        self.app.alert_win = None
+
+
+class LogWindow:
+    """独立运行日志小窗：可自由移动 / 收起；点关闭仅隐藏，日志继续累积。"""
+
+    def __init__(self, app):
+        self.app = app
+        self.visible = True
+        self.pin_on = False
+        self.win = tk.Toplevel(app)
+        apply_icon(self.win)
+        self.win.title('运行日志 · 预算监控小窗')
+        self.win.configure(bg=BG)
+        self.win.minsize(360, 240)
+        self.win.protocol('WM_DELETE_WINDOW', self.hide)
+
+        wrap = tk.Frame(self.win, bg=BG)
+        wrap.pack(fill='both', expand=True, padx=14, pady=12)
+        head = tk.Frame(wrap, bg=BG)
+        head.pack(fill='x', pady=(0, 8))
+        tk.Label(head, text='运行日志', font=(F_UI, 12, 'bold'), fg=TEXT, bg=BG).pack(side='left')
+        tk.Label(head, text='  LIVE', font=(F_NUM, 8), fg=DIM, bg=BG).pack(side='left')
+
+        def small_btn(text, cmd):
+            b = tk.Label(head, text=text, font=(F_UI, 9), fg=MUTED, bg=SURFACE2,
+                         padx=10, pady=3, cursor='hand2')
+            b.pack(side='right', padx=(6, 0))
+            b.bind('<Button-1>', lambda e: cmd())
+            b.bind('<Enter>', lambda e, w=b: w.configure(bg='#E7EBF0'))
+            return b
+
+        small_btn('收起', self.hide)
+        small_btn('清空', self.clear)
+        self.pin_btn = small_btn('置顶', self.toggle_pin)
+        self.pin_btn.bind('<Enter>', lambda e: None if self.pin_on else self.pin_btn.configure(bg='#E7EBF0'))
+
+        body = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        body.pack(fill='both', expand=True)
+        self.text = tk.Text(body, font=('Consolas', 9), bg=SURFACE, fg=MUTED,
+                            insertbackground=MUTED, relief='flat', bd=0,
+                            highlightthickness=0, selectbackground=SURFACE2,
+                            wrap='word', padx=10, pady=8)
+        sb = ttk.Scrollbar(body, orient='vertical', command=self.text.yview,
+                           style='Q.Vertical.TScrollbar')
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.text.pack(side='left', fill='both', expand=True)
+        self.win.after(140, self._titlebar)
+        self.visible = False
+        self.win.withdraw()
+
+    def open_beside(self):
+        """首次打开：摆到主窗右侧后再显示，避免先在左上角闪一下。"""
+        self.place_beside()
+        self.show()
+
+    def _titlebar(self):
+        """Win11：把小窗标题栏染成浅色，与主窗口一致。"""
+        try:
+            hwnd = ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2)
+            dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            dwm(hwnd, 20, ctypes.byref(ctypes.c_int(0)), 4)
+            caption = ctypes.c_uint32(0x00F9F8F6)
+            textc = ctypes.c_uint32(0x0030241B)
+            dwm(hwnd, 35, ctypes.byref(caption), 4)
+            dwm(hwnd, 36, ctypes.byref(textc), 4)
+        except Exception:
+            pass
+
+    def place_beside(self, w=470, h=440):
+        """默认放在主窗口右侧空位；右侧放不下则靠屏幕右缘。"""
+        try:
+            self.app.update_idletasks()
+            sx, sy = self.app.winfo_rootx(), self.app.winfo_rooty()
+            sw = self.app.winfo_width()
+            scr_w, scr_h = self.app.winfo_screenwidth(), self.app.winfo_screenheight()
+            x = sx + sw + 14
+            if x + w > scr_w - 8:
+                x = max(8, scr_w - w - 16)
+            y = sy + 56
+            if y + h > scr_h - 48:
+                y = max(8, scr_h - h - 70)
+            self.win.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        except Exception:
+            write_crash_log('place_beside://n' + traceback.format_exc())
+
+    def append(self, line):
+        try:
+            self.text.insert('end', line + '\n')
+            self.text.see('end')
+        except tk.TclError:
+            pass
+
+    def clear(self):
+        try:
+            self.text.delete('1.0', 'end')
+        except tk.TclError:
+            pass
+
+    def toggle_pin(self):
+        self.pin_on = not self.pin_on
+        try:
+            self.win.attributes('-topmost', self.pin_on)
+        except tk.TclError:
+            pass
+        self.pin_btn.configure(bg=ACCENT if self.pin_on else SURFACE2,
+                               fg='#FFFFFF' if self.pin_on else MUTED)
+
+    def hide(self):
+        self.visible = False
+        try:
+            self.win.withdraw()
+        except tk.TclError:
+            pass
+
+    def show(self):
+        self.visible = True
+        try:
+            self.win.deiconify()
+            self.win.lift()
+        except Exception:
+            write_crash_log('log show://n' + traceback.format_exc())
+
+
+def _center_popup(win, parent, w, h):
+    """把弹窗居中到父窗口（并保证不超出屏幕）。"""
+    try:
+        win.update_idletasks()
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        x = px + (pw - w) // 2
+        y = py + (ph - h) // 2
+        x = max(0, min(x, sw - w))
+        y = max(0, min(y, sh - h))
+        win.geometry('%dx%d+%d+%d' % (w, h, x, y))
+    except Exception:
+        pass
+
+
+def _mini_btn(master, text, cmd, primary=False, danger=False):
+    """小巧的文字按钮（规则管理列表 / 编辑窗用）。"""
+    bg = ACCENT if primary else ('#FDECEC' if danger else SURFACE2)
+    fg = '#FFFFFF' if primary else (ACCENT_D if danger else TEXT)
+    hover = '#F26065' if primary else ('#F9D9DA' if danger else '#E7EBF0')
+    lb = tk.Label(master, text=text, font=(F_UI, 9), bg=bg, fg=fg,
+                  padx=11, pady=5, cursor='hand2')
+    lb.bind('<Button-1>', lambda e: cmd())
+    lb.bind('<Enter>', lambda e, w=lb, h=hover: w.configure(bg=h))
+    lb.bind('<Leave>', lambda e, w=lb, b=bg: w.configure(bg=b))
+    return lb
+
+
+class RuleEditWindow(tk.Toplevel):
+    """新建 / 编辑一条预警规则：预算范围 + 按占比或按剩余预算 + 橙/红阈值。"""
+    LOWER_OPS = ('不限制', '大于', '大于等于')
+    UPPER_OPS = ('不限制', '小于', '小于等于')
+
+    def __init__(self, parent, app, rule=None):
+        super().__init__(parent)
+        self.app = app
+        self.orig = dict(rule) if rule else None
+        self.result = None
+        self.title('编辑规则' if rule else '新建规则')
+        apply_icon(self)
+        self.configure(bg=SURFACE)
+        self.resizable(False, False)
+        self.transient(parent)
+        self._build()
+        self.update_idletasks()
+        w = max(620, self.winfo_reqwidth())
+        h = max(460, self.winfo_reqheight())
+        _center_popup(self, parent, w, h)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.protocol('WM_DELETE_WINDOW', self.destroy)
+        self.bind('<Escape>', lambda e: self.destroy())
+        try:
+            self.lower_cb.focus_set()
+        except Exception:
+            pass
+
+    def _build(self):
+        wrap = tk.Frame(self, bg=SURFACE)
+        wrap.pack(fill='both', expand=True, padx=26, pady=(18, 8))
+        tk.Label(wrap, text=self.title(), font=(F_UI, 14, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w')
+        tk.Label(wrap, text='当调控预算落在下面的范围内时，按所选方式判断橙色 / 红色预警。',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE).pack(anchor='w', pady=(3, 12))
+
+        # ── 预算范围 ──
+        rf = tk.Frame(wrap, bg=SURFACE)
+        rf.pack(fill='x')
+        tk.Label(rf, text='调控预算范围', font=(F_UI, 10, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', pady=(0, 8))
+        rrow = tk.Frame(rf, bg=SURFACE)
+        rrow.pack(fill='x')
+        self.lower_op = tk.StringVar()
+        self.upper_op = tk.StringVar()
+        self.lower_val = tk.StringVar()
+        self.upper_val = tk.StringVar()
+        cb_style = dict(font=(F_UI, 10), state='readonly', width=7)
+        self.lower_cb = ttk.Combobox(rrow, textvariable=self.lower_op, values=self.LOWER_OPS, **cb_style)
+        self.lower_cb.pack(side='left')
+        self.lower_entry = tk.Entry(rrow, textvariable=self.lower_val, width=9, font=(F_NUM, 11),
+                                    bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
+                                    highlightbackground=LINE, highlightthickness=1, bd=0,
+                                    justify='center')
+        self.lower_entry.pack(side='left', padx=(8, 4), ipady=5)
+        tk.Label(rrow, text='元　至', font=(F_UI, 10), fg=MUTED, bg=SURFACE).pack(side='left', padx=(0, 8))
+        self.upper_cb = ttk.Combobox(rrow, textvariable=self.upper_op, values=self.UPPER_OPS, **cb_style)
+        self.upper_cb.pack(side='left')
+        self.upper_entry = tk.Entry(rrow, textvariable=self.upper_val, width=9, font=(F_NUM, 11),
+                                    bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
+                                    highlightbackground=LINE, highlightthickness=1, bd=0,
+                                    justify='center')
+        self.upper_entry.pack(side='left', padx=(8, 4), ipady=5)
+        tk.Label(rrow, text='元', font=(F_UI, 10), fg=MUTED, bg=SURFACE).pack(side='left')
+        self.lower_cb.bind('<<ComboboxSelected>>', self._sync_range)
+        self.upper_cb.bind('<<ComboboxSelected>>', self._sync_range)
+
+        # ── 监控方式 ──
+        mf = tk.Frame(wrap, bg=SURFACE)
+        mf.pack(fill='x', pady=(14, 0))
+        tk.Label(mf, text='监控方式', font=(F_UI, 10, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        mrow = tk.Frame(mf, bg=SURFACE)
+        mrow.pack(fill='x')
+        self.mode_var = tk.StringVar(value='pct')
+        for txt, val in (('按消耗占比（%）', 'pct'), ('按剩余预算（元）', 'remain')):
+            tk.Radiobutton(mrow, text=txt, variable=self.mode_var, value=val,
+                           command=self._sync_mode, font=(F_UI, 10), fg=TEXT, bg=SURFACE,
+                           activebackground=SURFACE, activeforeground=TEXT, selectcolor=SURFACE,
+                           highlightthickness=0, bd=0, padx=0, pady=3).pack(side='left', padx=(0, 26))
+
+        # ── 阈值 ──
+        tf = tk.Frame(wrap, bg=SURFACE)
+        tf.pack(fill='x', pady=(13, 0))
+        tk.Label(tf, text='预警阈值', font=(F_UI, 10, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        trow = tk.Frame(tf, bg=SURFACE)
+        trow.pack(fill='x')
+        self.o_var = tk.StringVar()
+        self.r_var = tk.StringVar()
+        tk.Label(trow, text='橙色预警', font=(F_UI, 10), fg=ORANGE_D, bg=SURFACE).pack(side='left')
+        self.o_pre = tk.Label(trow, text='消耗占比 ≥', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.o_pre.pack(side='left', padx=(6, 4))
+        tk.Entry(trow, textvariable=self.o_var, width=6, font=(F_NUM, 11), bg=SURFACE2, fg=ORANGE_D,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE,
+                 highlightthickness=1, bd=0, justify='center').pack(side='left', ipady=5)
+        self.o_unit = tk.Label(trow, text='%', font=(F_UI, 9), fg=DIM, bg=SURFACE)
+        self.o_unit.pack(side='left', padx=(4, 16))
+        tk.Label(trow, text='红色全屏', font=(F_UI, 10), fg=ACCENT_D, bg=SURFACE).pack(side='left')
+        self.r_pre = tk.Label(trow, text='消耗占比 ≥', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.r_pre.pack(side='left', padx=(6, 4))
+        tk.Entry(trow, textvariable=self.r_var, width=6, font=(F_NUM, 11), bg=SURFACE2, fg=ACCENT_D,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE,
+                 highlightthickness=1, bd=0, justify='center').pack(side='left', ipady=5)
+        self.r_unit = tk.Label(trow, text='%', font=(F_UI, 9), fg=DIM, bg=SURFACE)
+        self.r_unit.pack(side='left', padx=(4, 0))
+
+        tk.Label(wrap, text='范围两端都可选「不限制」；多条规则同时命中时优先使用范围更窄的规则；'
+                            '未命中任何规则的预算按「默认规则」判断（默认规则也可编辑 / 删除，'
+                            '删除后未命中规则的任务不再预警）。',
+                 font=(F_UI, 8), fg=MUTED, bg=SURFACE, justify='left', wraplength=560,
+                 ).pack(anchor='w', pady=(12, 0))
+
+        self.err_l = tk.Label(wrap, text='', font=(F_UI, 9), fg=ACCENT_D, bg=SURFACE,
+                              anchor='nw', justify='left', wraplength=550, height=2)
+        self.err_l.pack(fill='x', pady=(4, 0))
+
+        # 按钮栏放在 wrap 之外固定贴底，内容再多也不会把按钮挤出窗口
+        brow = tk.Frame(self, bg=SURFACE)
+        brow.pack(fill='x', padx=26, pady=(0, 18))
+        _mini_btn(brow, '取消', self.destroy).pack(side='right')
+        _mini_btn(brow, '保存规则', self.save, primary=True).pack(side='right', padx=(0, 10))
+
+        # 初值
+        if self.orig:
+            rl = self.orig
+            mn, mx = rl.get('min'), rl.get('max')
+            self.lower_op.set('不限制' if mn is None else ('大于等于' if rl.get('min_inc') else '大于'))
+            self.upper_op.set('不限制' if mx is None else ('小于等于' if rl.get('max_inc') else '小于'))
+            self.lower_val.set('' if mn is None else _fmt_num(mn))
+            self.upper_val.set('' if mx is None else _fmt_num(mx))
+            self.mode_var.set('remain' if rl.get('mode') == 'remain' else 'pct')
+            self.o_var.set(_fmt_num(rl.get('orange')))
+            self.r_var.set(_fmt_num(rl.get('red')))
+        else:
+            self.lower_op.set('大于等于')
+            self.upper_op.set('小于')
+            self.lower_val.set('500')
+            self.upper_val.set('1000')
+            self.mode_var.set('pct')
+            self.o_var.set('50')
+            self.r_var.set('70')
+        self._sync_range()
+        self._sync_mode()
+
+    def _sync_range(self, _=None):
+        for cb, op, ent, val in ((self.lower_cb, self.lower_op, self.lower_entry, self.lower_val),
+                                 (self.upper_cb, self.upper_op, self.upper_entry, self.upper_val)):
+            try:
+                if op.get() == '不限制':
+                    val.set('')
+                    ent.configure(state='disabled', bg='#EEF1F4', fg=DIM)
+                else:
+                    ent.configure(state='normal', bg=SURFACE2, fg=TEXT)
+            except tk.TclError:
+                pass
+
+    def _sync_mode(self):
+        if self.mode_var.get() == 'remain':
+            self.o_pre.configure(text='剩余预算 <')
+            self.r_pre.configure(text='剩余预算 <')
+            self.o_unit.configure(text='元')
+            self.r_unit.configure(text='元')
+            if self.o_var.get().strip() == '50' and self.r_var.get().strip() == '70':
+                self.o_var.set('500')
+                self.r_var.set('300')
+        else:
+            self.o_pre.configure(text='消耗占比 ≥')
+            self.r_pre.configure(text='消耗占比 ≥')
+            self.o_unit.configure(text='%')
+            self.r_unit.configure(text='%')
+            if self.o_var.get().strip() == '500' and self.r_var.get().strip() == '300':
+                self.o_var.set('50')
+                self.r_var.set('70')
+
+    def save(self):
+        rid = self.orig.get('id', '') if self.orig else ''
+        rule, err = build_rule_from_fields(
+            self.lower_op.get(), self.lower_val.get(),
+            self.upper_op.get(), self.upper_val.get(),
+            self.mode_var.get(), self.o_var.get(), self.r_var.get(), rid)
+        if err:
+            self.err_l.configure(text='⚠ ' + err)
+            return
+        self.result = rule
+        self.destroy()
+
+
+class RoiRuleEditWindow(tk.Toplevel):
+    """新建 / 编辑一条「调控支付ROI」预警规则：
+    消耗前提（调控消耗 > X 才判）+ 条件（ROI 低于阈值 / ROI 比上一轮下降 ≥ X%）+ 橙/红阈值。"""
+
+    def __init__(self, parent, app, rule=None):
+        super().__init__(parent)
+        self.app = app
+        self.orig = dict(rule) if rule else None
+        self.result = None
+        self.title('编辑 ROI 规则' if rule else '新建 ROI 规则')
+        apply_icon(self)
+        self.configure(bg=SURFACE)
+        self.resizable(False, False)
+        self.transient(parent)
+        self._build()
+        self.update_idletasks()
+        w = max(620, self.winfo_reqwidth())
+        h = max(360, self.winfo_reqheight())
+        _center_popup(self, parent, w, h)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.protocol('WM_DELETE_WINDOW', self.destroy)
+        self.bind('<Escape>', lambda e: self.destroy())
+
+    def _build(self):
+        wrap = tk.Frame(self, bg=SURFACE)
+        wrap.pack(fill='both', expand=True, padx=26, pady=(16, 8))
+        tk.Label(wrap, text=self.title(), font=(F_UI, 14, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w')
+        tk.Label(wrap, text='当下面条件满足时，按 ROI 阈值给该任务橙色（软件内）/ 红色（全屏）预警。',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE).pack(anchor='w', pady=(3, 10))
+
+        # ── 消耗前提 ──
+        cf = tk.Frame(wrap, bg=SURFACE)
+        cf.pack(fill='x')
+        tk.Label(cf, text='消耗前提', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        crow = tk.Frame(cf, bg=SURFACE)
+        crow.pack(fill='x')
+        tk.Label(crow, text='调控消耗 >', font=(F_UI, 10), fg=TEXT, bg=SURFACE).pack(side='left')
+        self.mc_var = tk.StringVar()
+        tk.Entry(crow, textvariable=self.mc_var, width=8, font=(F_NUM, 11), bg=SURFACE2, fg=TEXT,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE,
+                 highlightthickness=1, bd=0, justify='center').pack(side='left', padx=(8, 4), ipady=5)
+        tk.Label(crow, text='元　（消耗不超过这个数的任务不判这条规则；0 或留空 = 不限制）',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE).pack(side='left')
+
+        # ── 条件类型 ──
+        kf = tk.Frame(wrap, bg=SURFACE)
+        kf.pack(fill='x', pady=(12, 0))
+        tk.Label(kf, text='预警条件', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        self.kind_var = tk.StringVar(value='value')
+        krow = tk.Frame(kf, bg=SURFACE)
+        krow.pack(fill='x')
+        for txt, val in (('调控支付ROI 低于阈值', 'value'), ('调控支付ROI 比上一轮下降', 'drop')):
+            tk.Radiobutton(krow, text=txt, variable=self.kind_var, value=val,
+                           command=self._sync_kind, font=(F_UI, 10), fg=TEXT, bg=SURFACE,
+                           activebackground=SURFACE, activeforeground=TEXT, selectcolor=SURFACE,
+                           highlightthickness=0, bd=0, padx=0, pady=3).pack(side='left', padx=(0, 26))
+
+        # ── 阈值 ──
+        tf = tk.Frame(wrap, bg=SURFACE)
+        tf.pack(fill='x', pady=(10, 0))
+        tk.Label(tf, text='预警阈值', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w', pady=(0, 6))
+        trow = tk.Frame(tf, bg=SURFACE)
+        trow.pack(fill='x')
+        tk.Label(trow, text='橙色预警', font=(F_UI, 10), fg=ORANGE_D, bg=SURFACE).pack(side='left')
+        self.o_pre = tk.Label(trow, text='ROI ≤', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.o_pre.pack(side='left', padx=(6, 4))
+        self.o_var = tk.StringVar()
+        self.o_entry = tk.Entry(trow, textvariable=self.o_var, width=7, font=(F_NUM, 11), bg=SURFACE2,
+                                fg=ORANGE_D, insertbackground=TEXT, relief='flat',
+                                highlightbackground=LINE, highlightthickness=1, bd=0, justify='center')
+        self.o_entry.pack(side='left', ipady=5)
+        self.o_unit = tk.Label(trow, text='', font=(F_UI, 9), fg=DIM, bg=SURFACE)
+        self.o_unit.pack(side='left', padx=(2, 16))
+        tk.Label(trow, text='红色全屏', font=(F_UI, 10), fg=ACCENT_D, bg=SURFACE).pack(side='left')
+        self.r_pre = tk.Label(trow, text='ROI ≤', font=(F_UI, 10), fg=TEXT, bg=SURFACE)
+        self.r_pre.pack(side='left', padx=(6, 4))
+        self.r_var = tk.StringVar()
+        self.r_entry = tk.Entry(trow, textvariable=self.r_var, width=7, font=(F_NUM, 11), bg=SURFACE2,
+                                fg=ACCENT_D, insertbackground=TEXT, relief='flat',
+                                highlightbackground=LINE, highlightthickness=1, bd=0, justify='center')
+        self.r_entry.pack(side='left', ipady=5)
+        self.r_unit = tk.Label(trow, text='', font=(F_UI, 9), fg=DIM, bg=SURFACE)
+        self.r_unit.pack(side='left', padx=(2, 0))
+
+        self.hint_l = tk.Label(wrap, text='', font=(F_UI, 8), fg=MUTED, bg=SURFACE, justify='left',
+                               wraplength=560)
+        self.hint_l.pack(anchor='w', pady=(10, 0))
+
+        self.en_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(wrap, text='启用这条 ROI 规则', variable=self.en_var, font=(F_UI, 10),
+                       fg=TEXT, bg=SURFACE, activebackground=SURFACE, selectcolor=SURFACE,
+                       highlightthickness=0, bd=0).pack(anchor='w', pady=(10, 0))
+
+        self.err_l = tk.Label(wrap, text='', font=(F_UI, 9), fg=ACCENT_D, bg=SURFACE, anchor='w')
+        self.err_l.pack(fill='x', pady=(4, 0))
+
+        brow = tk.Frame(self, bg=SURFACE)
+        brow.pack(fill='x', padx=26, pady=(0, 16))
+        _mini_btn(brow, '取消', self.destroy).pack(side='right')
+        _mini_btn(brow, '保存规则', self.save, primary=True).pack(side='right', padx=(0, 10))
+
+        if self.orig:
+            rl = self.orig
+            try:
+                _mc = float(rl.get('min_cost') or 0)
+            except (TypeError, ValueError):
+                _mc = 0.0
+            self.mc_var.set(_fmt_num(_mc) if _mc > 0 else '0')
+            self.kind_var.set('drop' if rl.get('kind') == 'drop' else 'value')
+            self.o_var.set(_fmt_num(rl.get('orange')))
+            self.r_var.set(_fmt_num(rl.get('red')))
+            self.en_var.set(bool(rl.get('enabled', True)))
+        else:
+            self.mc_var.set('0')
+            self.kind_var.set('value')
+            self.o_var.set('4')
+            self.r_var.set('3')
+        self._sync_kind()
+
+    def _sync_kind(self):
+        if self.kind_var.get() == 'drop':
+            self.o_pre.configure(text='较上一轮下降 ≥')
+            self.r_pre.configure(text='较上一轮下降 ≥')
+            self.o_unit.configure(text='%')
+            self.r_unit.configure(text='%')
+            self.hint_l.configure(text='例子：上一轮 ROI 5.0 → 本轮 4.0，下降 20%。'
+                                       '需满足 0 < 橙色 < 红色（如 橙 10% / 红 20%：下降≥10% 橙色，≥20% 全屏红）。')
+        else:
+            self.o_pre.configure(text='ROI ≤')
+            self.r_pre.configure(text='ROI ≤')
+            self.o_unit.configure(text='')
+            self.r_unit.configure(text='')
+            self.hint_l.configure(text='例子：消耗 >20 元且 ROI ≤4 预警（橙 4 / 红 3）。'
+                                       '需满足 0 < 红色 ≤ 橙色（ROI 越低越差）。')
+
+    def save(self):
+        s = str(self.mc_var.get()).strip()
+        try:
+            mc = float(s) if s else 0.0
+        except ValueError:
+            self.err_l.configure(text='⚠ 消耗前提必须是数字（0 或留空 = 不限制）')
+            return
+        if not math.isfinite(mc) or mc < 0:
+            self.err_l.configure(text='⚠ 消耗前提不能小于 0')
+            return
+        try:
+            o = float(str(self.o_var.get()).strip())
+            r = float(str(self.r_var.get()).strip())
+        except (TypeError, ValueError):
+            self.err_l.configure(text='⚠ 橙色 / 红色阈值必须是数字')
+            return
+        if not (math.isfinite(o) and math.isfinite(r)):
+            self.err_l.configure(text='⚠ 橙色 / 红色阈值必须是数字')
+            return
+        kind = self.kind_var.get() or 'value'
+        if kind == 'drop':
+            if not (0 < o < r <= 1000):
+                self.err_l.configure(text='⚠ 按「比上一轮下降」需满足：0 < 橙色 < 红色 ≤ 1000（单位 %）')
+                return
+        else:
+            if not (0 < r <= o):
+                self.err_l.configure(text='⚠ 按「ROI 低于阈值」需满足：0 < 红色 ≤ 橙色')
+                return
+        rid = (self.orig or {}).get('id') or ''
+        rule = normalize_roi_rule({'id': rid, 'enabled': bool(self.en_var.get()), 'min_cost': mc,
+                                   'kind': kind, 'orange': o, 'red': r})
+        if rule is None:
+            self.err_l.configure(text='⚠ 规则参数无效，请检查输入')
+            return
+        if not rule.get('id'):
+            used = [x.get('id') for x in (store.get('roi_rules') or []) if isinstance(x, dict)]
+            rule['id'] = new_roi_rule_id(used)
+        self.app.save_roi_rule(rule)
+        self.destroy()
+
+
+class RoiRuleManagerWindow(tk.Toplevel):
+    """调控支付ROI 预警规则管理：查看 / 新建 / 编辑 / 删除 / 启停。"""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.title('调控支付ROI 预警规则')
+        apply_icon(self)
+        self.configure(bg=BG)
+        self.geometry('720x520')
+        self.minsize(640, 420)
+        self.transient(parent)
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(fill='both', expand=True, padx=16, pady=14)
+        head = tk.Frame(wrap, bg=BG)
+        head.pack(fill='x')
+        tk.Label(head, text='调控支付ROI 预警规则（独立于预算档位规则）',
+                 font=(F_UI, 13, 'bold'), fg=TEXT, bg=BG).pack(side='left')
+        _mini_btn(head, '＋ 新建 ROI 规则', self.add_rule, primary=True).pack(side='right')
+        tk.Label(wrap, justify='left', wraplength=660, font=(F_UI, 9), fg=MUTED, bg=BG,
+                 text='每条规则可设：消耗前提（调控消耗 > X 才判）、预警条件（调控支付ROI 低于阈值 / 比上一轮下降 ≥ X%）、橙/红阈值。\n'
+                      '命中后和预算预警同一套提醒（橙色＝软件内；红色＝全屏红框＋顶部提醒条）；两边互不影响。'
+                 ).pack(anchor='w', pady=(6, 8))
+        self.list_box = tk.Frame(wrap, bg=BG)
+        self.list_box.pack(fill='both', expand=True)
+        self.render()
+
+    def render(self):
+        for w in self.list_box.winfo_children():
+            w.destroy()
+        with lock:
+            rules = [dict(x) for x in (store.get('roi_rules') or []) if isinstance(x, dict)]
+        if not rules:
+            tk.Label(self.list_box,
+                     text='还没有 ROI 规则 —— 点右上角「＋ 新建 ROI 规则」添加'
+                          '（例如：消耗 >20 且 ROI ≤4 橙 / ≤3 红；或 ROI 比上一轮下降 ≥10% 橙 / ≥20% 红）。',
+                     font=(F_UI, 9), fg=DIM, bg=BG).pack(anchor='w')
+            return
+        for rr in rules:
+            row = tk.Frame(self.list_box, bg=SURFACE)
+            row.pack(fill='x', pady=3)
+            inner = tk.Frame(row, bg=SURFACE)
+            inner.pack(fill='x', padx=12, pady=8)
+            en = bool(rr.get('enabled', True))
+            tk.Label(inner, text=('● ' if en else '○ ') + roi_rule_desc(rr),
+                     font=(F_UI, 10, 'bold' if en else 'normal'),
+                     fg=(TEXT if en else DIM), bg=SURFACE).pack(side='left')
+            _mini_btn(inner, '删除', lambda r=rr: self.on_delete(r)).pack(side='right', padx=(6, 0))
+            _mini_btn(inner, '编辑', lambda r=rr: self.on_edit(r)).pack(side='right', padx=(6, 0))
+            _mini_btn(inner, ('停用' if en else '启用'), lambda r=rr: self.on_toggle(r)).pack(side='right', padx=(6, 0))
+
+    def add_rule(self):
+        RoiRuleEditWindow(self, self.app, None)
+
+    def on_edit(self, rr):
+        RoiRuleEditWindow(self, self.app, rr)
+
+    def on_delete(self, rr):
+        if messagebox.askokcancel('删除 ROI 规则', '删除这条 ROI 规则？\n%s' % roi_rule_desc(rr), parent=self):
+            self.app.delete_roi_rule(rr.get('id'))
+
+    def on_toggle(self, rr):
+        self.app.toggle_roi_rule(rr.get('id'))
+
+
+class RuleManagerWindow(tk.Toplevel):
+    """规则管理：查看 / 新建 / 编辑 / 删除全部预算档位规则。"""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.title('预警规则管理')
+        apply_icon(self)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.minsize(660, 440)
+        self._build()
+        self.refresh_rules()
+        self.update_idletasks()
+        w = max(860, min(self.winfo_reqwidth(), 980))
+        h = max(640, min(self.winfo_reqheight(), 720))
+        _center_popup(self, parent, w, h)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.bind('<Escape>', lambda e: self.close())
+
+    def _build(self):
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill='x', padx=22, pady=(18, 12))
+        htxt = tk.Frame(head, bg=BG)
+        htxt.pack(side='left')
+        tk.Label(htxt, text='预警规则管理', font=(F_UI, 15, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
+        tk.Label(htxt, text='按预算范围匹配；多条命中取更窄范围；默认规则可编辑 / 删除',
+                 font=(F_UI, 9), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 0))
+        Btn(head, '＋ 新建规则', self.add_rule, primary=True, width=9).pack(side='right')
+
+        self.wrap = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        self.wrap.pack(fill='both', expand=True, padx=22, pady=(0, 12))
+        self.cv = tk.Canvas(self.wrap, bg=SURFACE, highlightthickness=0, bd=0)
+        self.sb = ttk.Scrollbar(self.wrap, orient='vertical', command=self.cv.yview,
+                                style='Q.Vertical.TScrollbar')
+        self.inner = tk.Frame(self.cv, bg=SURFACE)
+        self.inner_id = self.cv.create_window((0, 0), window=self.inner, anchor='nw')
+        self.cv.configure(yscrollcommand=self.sb.set)
+        self.sb.pack(side='right', fill='y')
+        self.cv.pack(side='left', fill='both', expand=True)
+        self.inner.bind('<Configure>',
+                        lambda e: self.cv.configure(scrollregion=self.cv.bbox('all')))
+        self.cv.bind('<Configure>',
+                     lambda e: self.cv.itemconfig(self.inner_id, width=e.width))
+        self.cv.bind('<MouseWheel>',
+                     lambda e: self.cv.yview_scroll(int(-e.delta / 120), 'units'))
+
+        foot = tk.Frame(self, bg=BG)
+        foot.pack(fill='x', padx=22, pady=(0, 16))
+        tk.Label(foot, text='修改后立即生效并记住 · 默认规则也可编辑 / 删除或恢复',
+                 font=(F_UI, 9), fg=DIM, bg=BG).pack(side='left')
+        Btn(foot, '完成', self.close, width=5).pack(side='right')
+
+    def refresh_rules(self):
+        for ch in self.inner.winfo_children():
+            ch.destroy()
+        with lock:
+            rules = [dict(r) for r in (store.get('rules') or [])]
+        base = next((r for r in rules if r.get('id') == BASE_RULE_ID), None)
+        normal = [r for r in rules if r.get('id') != BASE_RULE_ID]
+        if not normal:
+            txt = ('还没有预算档位规则 —— 点右上角「＋ 新建规则」添加。\n' +
+                   ('未命中规则的任务按下方默认规则判断。' if base else
+                    '当前没有任何规则：所有任务都不会发送预警。'))
+            tk.Label(self.inner, text=txt, font=(F_UI, 10), fg=MUTED, bg=SURFACE,
+                     justify='left', padx=16, pady=20).pack(anchor='w')
+        for i, rule in enumerate(normal):
+            box = tk.Frame(self.inner, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+            box.pack(fill='x', padx=14, pady=(14 if i == 0 else 0, 10))
+            # 先放右侧按钮（按自身需求宽度占位），左侧文字再占用剩余宽度并自动换行，避免按钮被挤裁
+            btns = tk.Frame(box, bg=SURFACE)
+            btns.pack(side='right', padx=12, pady=10)
+            _mini_btn(btns, '编辑', lambda rl=rule: self.edit_rule(rl)).pack(side='left', padx=(0, 8))
+            _mini_btn(btns, '删除', lambda rl=rule: self.delete_rule(rl), danger=True).pack(side='left')
+            left = tk.Frame(box, bg=SURFACE)
+            left.pack(side='left', fill='x', expand=True, padx=14, pady=10)
+            title, detail = rule_detail(rule)
+            tk.Label(left, text='规则 %d　·　%s' % (i + 1, title), font=(F_UI, 10, 'bold'),
+                     fg=TEXT, bg=SURFACE).pack(anchor='w')
+            tk.Label(left, text=detail, font=(F_UI, 9), fg=MUTED, bg=SURFACE,
+                     anchor='w', justify='left', wraplength=570).pack(anchor='w', pady=(4, 0))
+        # 默认规则（未命中其他规则时兜底）：同样可编辑 / 删除 / 删除后恢复
+        fb = tk.Frame(self.inner, bg='#F8F9FB', highlightbackground=LINE, highlightthickness=1)
+        fb.pack(fill='x', padx=14, pady=(0 if normal else 14, 14))
+        if base is not None:
+            btns = tk.Frame(fb, bg='#F8F9FB')
+            btns.pack(side='right', padx=12, pady=10)
+            _mini_btn(btns, '编辑', lambda rl=base: self.edit_rule(rl)).pack(side='left', padx=(0, 8))
+            _mini_btn(btns, '删除', lambda rl=base: self.delete_rule(rl), danger=True).pack(side='left')
+            fbl = tk.Frame(fb, bg='#F8F9FB')
+            fbl.pack(side='left', fill='x', expand=True, padx=14, pady=10)
+            rng = rule_range_label(base)
+            head = '默认规则（未命中其他规则时）'
+            if rng != '全部预算':
+                head += '　·　' + rng
+            tk.Label(fbl, text=head, font=(F_UI, 10, 'bold'), fg=TEXT,
+                     bg='#F8F9FB').pack(anchor='w')
+            _title, detail = rule_detail(base)
+            tk.Label(fbl, text=detail, font=(F_UI, 9), fg=MUTED, bg='#F8F9FB',
+                     anchor='w', justify='left', wraplength=560).pack(anchor='w', pady=(4, 0))
+        else:
+            fbl = tk.Frame(fb, bg='#F8F9FB')
+            fbl.pack(side='left', fill='x', expand=True, padx=14, pady=10)
+            tk.Label(fbl, text='默认规则已删除', font=(F_UI, 10, 'bold'), fg=TEXT,
+                     bg='#F8F9FB').pack(anchor='w')
+            tk.Label(fbl, text='未命中任何规则的任务不再发送预警；点右侧「恢复默认规则」可重新添加。',
+                     font=(F_UI, 9), fg=MUTED, bg='#F8F9FB', anchor='w', justify='left',
+                     wraplength=520).pack(anchor='w', pady=(4, 0))
+            btns = tk.Frame(fb, bg='#F8F9FB')
+            btns.pack(side='right', padx=12, pady=10)
+            _mini_btn(btns, '恢复默认规则', self.restore_default_rule).pack(side='left')
+
+    def add_rule(self):
+        dlg = RuleEditWindow(self, self.app, None)
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        with lock:
+            rs = store.get('rules')
+            used = set(r.get('id') for r in (rs or []))
+            rl = dict(dlg.result)
+            if not rl.get('id') or rl['id'] in used:
+                rl['id'] = new_rule_id(used)
+            idx = next((i for i, x in enumerate(rs or []) if x.get('id') == BASE_RULE_ID),
+                       len(rs or []))
+            rs.insert(idx, rl)
+        self.app.apply_rules_change('新建规则')
+        self.refresh_rules()
+
+    def restore_default_rule(self):
+        with lock:
+            if get_base_rule() is not None:
+                return
+            store['rules'].append(new_base_rule())
+        self.app.apply_rules_change('恢复默认规则')
+        self.refresh_rules()
+
+    def edit_rule(self, rule):
+        dlg = RuleEditWindow(self, self.app, rule)
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        with lock:
+            for i, rl in enumerate(store.get('rules') or []):
+                if rl.get('id') == rule.get('id'):
+                    store['rules'][i] = dict(dlg.result)
+                    break
+        self.app.apply_rules_change('编辑规则')
+        self.refresh_rules()
+
+    def delete_rule(self, rule):
+        is_base = rule.get('id') == BASE_RULE_ID
+        if is_base:
+            _title, detail = rule_detail(rule)
+            ok = messagebox.askyesno(
+                '删除默认规则',
+                '确定删除默认规则？\n\n%s\n\n删除后，未命中其他规则的任务将不再发送预警；'
+                '之后可在规则管理底部点「恢复默认规则」找回。' % detail, parent=self)
+        else:
+            title, detail = rule_detail(rule)
+            ok = messagebox.askyesno(
+                '删除规则',
+                '确定删除这条规则？\n\n%s\n%s\n\n删除后，落在该范围的任务将改按其他规则 / 默认规则判断。'
+                % (title, detail), parent=self)
+        if not ok:
+            return
+        with lock:
+            store['rules'] = [rl for rl in (store.get('rules') or [])
+                              if rl.get('id') != rule.get('id')]
+        self.app.apply_rules_change('删除默认规则' if is_base else '删除规则')
+        self.refresh_rules()
+
+    def close(self):
+        try:
+            if self.app.rule_win is self:
+                self.app.rule_win = None
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title('千川调控预算监控')
+        apply_icon(self)
+        # 固定每次打开都为同一尺寸（与截图一致，完整显示账号卡片 / 统计 / 规则 / 预警列表）
+        self.geometry('1240x1766')
+        self.minsize(1060, 780)
+        self.configure(bg=BG)
+        self.alert_win = None
+        self.rule_win = None
+        store['cmd_seq'] = int(time.time() * 1000)   # 序号用毫秒时间戳起算，重启后扩展也不会漏指令
+        load_snapshot()
+        self.protocol('WM_DELETE_WINDOW', self.quit_app)
+        self._dark_titlebar()
+        self._style()
+        self.build()
+        self.after(200, self.drain)
+        self.after(1000, self.tick)
+        threading.Thread(target=serve, daemon=True).start()
+        self.after(420, self._initial_sync)
+        log('等待扩展推送 · 每 5 分钟自动刷新采集')
+
+    def _initial_sync(self):
+        """窗口显示后：请扩展立刻上报一次（只读采集）；运行日志小窗不自动打开，点「运行日志」才显示。"""
+        try:
+            request_report()
+        except Exception:
+            write_crash_log('request_report://n' + traceback.format_exc())
+
+    def toggle_log(self):
+        if self.log_win.visible:
+            self.log_win.hide()
+        else:
+            self.log_win.open_beside()
+
+    def report_callback_exception(self, exc, val, tb):
+        """界面回调里的异常只记日志，不让主窗口闪退。"""
+        text = ''.join(traceback.format_exception(exc, val, tb))
+        write_crash_log('UI 回调异常：\n' + text)
+        try:
+            log('界面操作出错：%s（详见 monitor_error.log）' % val)
+        except Exception:
+            pass
+
+    def _dark_titlebar(self):
+        """Windows 11：把系统标题栏染成同色，避免白色割裂"""
+        self.after(200, self._apply_dwm)
+
+    def _apply_dwm(self):
+        try:
+            hwnd = ctypes.windll.user32.GetAncestor(self.winfo_id(), 2)  # GA_ROOT
+            dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            dwm(hwnd, 20, ctypes.byref(ctypes.c_int(0)), 4)   # 浅色标题栏
+            caption = ctypes.c_uint32(0x00F9F8F6) # COLORREF = 0x00BBGGRR for #F6F8F9
+            textc = ctypes.c_uint32(0x0030241B)   # #1B2430
+            dwm(hwnd, 35, ctypes.byref(caption), 4)
+            dwm(hwnd, 36, ctypes.byref(textc), 4)
+        except Exception:
+            pass
+
+    def _style(self):
+        st = ttk.Style()
+        try:
+            st.theme_use('clam')
+        except tk.TclError:
+            pass
+        st.configure('Q.Treeview', background=SURFACE, fieldbackground=SURFACE,
+                     foreground=TEXT, borderwidth=0, rowheight=36,
+                     font=(F_UI, 10))
+        st.configure('Q.Treeview.Heading', background=SURFACE, foreground=MUTED,
+                     borderwidth=0, relief='flat', font=(F_UI, 9))
+        st.map('Q.Treeview', background=[('selected', '#FDEEEF')],
+               foreground=[('selected', TEXT)])
+        try:
+            st.layout('Q.Treeview', [('Q.Treeview.treearea', {'sticky': 'nswe'})])
+        except tk.TclError:
+            pass
+        st.configure('Q.Vertical.TScrollbar', background='#DFE4EA', troughcolor=SURFACE,
+                     bordercolor=SURFACE, arrowcolor=MUTED, gripcount=0,
+                     lightcolor=SURFACE, darkcolor=SURFACE)
+        st.map('Q.Vertical.TScrollbar', background=[('active', '#C9D0D9')])
+
+    def _header_single(self, dot_fg, text, text_fg):
+        """右上角只显示一个状态图标（全部在线 / 全部掉线 / 预警暂停 / 未连接）。"""
+        self.dot_off.pack_forget()
+        self.status_off.pack_forget()
+        self.dot.configure(fg=dot_fg)
+        self.status.configure(text=text, fg=text_fg)
+
+    def _header_split(self, online_n, offline_n):
+        """右上角分开显示在线 / 掉线：绿点 ● = 在线，红点 ● = 掉线，一眼区分。"""
+        self.dot.configure(fg=(GREEN if online_n > 0 else DIM))
+        self.status.configure(text='%d 在线' % online_n, fg=(TEXT if online_n > 0 else MUTED))
+        if not self.dot_off.winfo_ismapped():
+            self.dot_off.pack(side='left', padx=(16, 5))
+            self.status_off.pack(side='left')
+        self.dot_off.configure(fg=(ACCENT if offline_n > 0 else DIM))
+        self.status_off.configure(text='%d 掉线' % offline_n,
+                                  fg=(ACCENT_D if offline_n > 0 else DIM))
+
+    def build(self):
+        # 顶部品牌区
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill='x', padx=30, pady=(20, 14))
+        mark = tk.Frame(head, bg=ACCENT, width=8, height=30)
+        mark.pack(side='left', padx=(0, 14))
+        titles = tk.Frame(head, bg=BG)
+        titles.pack(side='left')
+        tk.Label(titles, text='千川调控预算监控', font=(F_UI, 19, 'bold'),
+                 fg=TEXT, bg=BG).pack(anchor='w')
+        tk.Label(titles, text='每个浏览器一个直播间  ·  每 5 分钟自动刷新页面采集  ·  达阈值预警（橙：软件内 / 红：全屏）',
+                 font=(F_UI, 9), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 0))
+
+        self.pill = Card(head, radius=18, fill=SURFACE2, pad=12, height=38, width=340)
+        self.pill.pack(side='right')
+        pb = self.pill.body
+        # 右上角连接状态：在线（绿点 ●）与掉线（红点 ●）分开显示，颜色 + 文案都区分
+        self.dot = tk.Label(pb, text='●', font=(F_NUM, 10), fg=GREEN, bg=SURFACE2)
+        self.dot.pack(side='left', padx=(2, 5))
+        self.status = tk.Label(pb, text='等待数据', font=(F_UI, 10),
+                               fg=TEXT, bg=SURFACE2)
+        self.status.pack(side='left')
+        self.dot_off = tk.Label(pb, text='●', font=(F_NUM, 10), fg=ACCENT, bg=SURFACE2)
+        self.status_off = tk.Label(pb, text='', font=(F_UI, 10), fg=ACCENT_D, bg=SURFACE2)
+        self.clock = tk.Label(pb, text='', font=(F_NUM, 9), fg=MUTED, bg=SURFACE2)
+        self.clock.pack(side='right', padx=(10, 2))
+        for wdg in (pb, self.dot, self.status, self.dot_off, self.status_off, self.clock):
+            wdg.configure(cursor='hand2')
+            wdg.bind('<Button-1>', lambda e: self.show_help())
+
+        # 监控账号区标题 + 「⟳ 立即刷新」/「＋ 添加账号」（已保存账号一直保留，可删除 / 未打开可开始监控）
+        acc_head = tk.Frame(self, bg=BG)
+        acc_head.pack(fill='x', padx=30, pady=(0, 8))
+        tk.Label(acc_head, text='监控账号', font=(F_UI, 11, 'bold'), fg=TEXT, bg=BG).pack(side='left')
+        # 先占住右侧按钮，避免提示文字过长把按钮挤出窗口
+        Btn(acc_head, '＋ 添加账号', self.open_add_dialog, width=8).pack(side='right')
+        # 手动刷新：点一下立刻让各在线浏览器的扩展 F5 刷新监控页再采集上报，不用等 5 分钟一次的自动刷新
+        self.refresh_btn = Btn(acc_head, '⟳ 立即刷新', self.manual_refresh, width=9)
+        self.refresh_btn.pack(side='right', padx=(0, 8))
+        # 自动更新扩展：通知各浏览器的扩展自行重载（读取磁盘上的最新版扩展文件），不用逐个点刷新图标
+        self.ext_btn = Btn(acc_head, '⟳ 自动更新扩展', self.auto_update_extensions, width=11)
+        self.ext_btn.pack(side='right', padx=(0, 8))
+        # 一键识别：扫描本机装了本扩展的浏览器个人资料，并请它们扫描当前打开的千川网页来区分直播间
+        self.scan_btn = Btn(acc_head, '🔍 一键识别', self.scan_browsers_identify, width=8)
+        self.scan_btn.pack(side='right', padx=(0, 8))
+        self._ext_update = None      # 正在进行的自动更新任务状态（见 auto_update_extensions）
+        self._ext_gen = 0            # 自动更新轮次编号：旧轮次的回调自动作废
+        self._ext_update_at = 0
+        self.acc_hint = tk.Label(acc_head, text='已保存的账号可删除；未打开的点「开始监控」即可',
+                                 font=(F_UI, 9), fg=MUTED, bg=BG)
+        self.acc_hint.pack(side='left', padx=(10, 0))
+
+        # 多直播间 / 多浏览器 独立监控卡（打开即可见；每个浏览器一个直播间）
+        self.ov = tk.Frame(self, bg=BG)
+        self.ov.pack(fill='x', padx=30, pady=(0, 12))
+        self.mon_cards = {}
+        self._mon_keys = None
+        self._mon_cols = 0
+        self._mon_sig = ''
+
+
+        # 统计卡片
+        stats = tk.Frame(self, bg=BG)
+        stats.pack(fill='x', padx=30, pady=(0, 12))
+        for i in range(5):
+            stats.grid_columnconfigure(i, weight=1)
+        self.stat_labels = {}
+        self.stat_hints = {}
+        for i, (key, name, hint) in enumerate([
+            ('rooms', '监控直播间', 'ONLINE / TOTAL'),
+            ('plans', '发现计划', 'PLANS'),
+            ('rows', '调控任务', 'TASKS'),
+            ('orange', '橙色预警', '按档位'),
+            ('red', '红色预警', '按档位'),
+        ]):
+            c = Card(stats, height=126, pad=14)
+            c.grid(row=0, column=i, sticky='nsew', padx=(0 if i == 0 else 12, 0))
+            b = c.body
+            hl = tk.Label(b, text='%s  ·  %s' % (name, hint), font=(F_UI, 8), fg=MUTED,
+                          bg=SURFACE)
+            hl.pack(anchor='w')
+            self.stat_hints[key] = hl
+            v = tk.Label(b, text='—', font=(F_NUM, 21, 'bold'), fg=TEXT, bg=SURFACE)
+            v.pack(anchor='w', pady=(4, 0))
+            self.stat_labels[key] = v
+        self.stat_labels['orange'].configure(fg=ORANGE)
+        self.stat_labels['red'].configure(fg=ACCENT)
+        self.stat_labels['rooms'].configure(fg=GREEN)
+
+        # 设置区（第 1 行：默认规则阈值 + 去重间隔 + 暂停；第 2 行：规则摘要 + 规则管理 / 新建规则）
+        cfg = Card(self, height=134, pad=12)
+        cfg.pack(fill='x', padx=30, pady=(0, 12))
+        b = cfg.body
+        row1 = tk.Frame(b, bg=SURFACE)
+        row1.pack(fill='x')
+        self.thr_title = tk.Label(row1, text='默认规则', font=(F_UI, 10), fg=MUTED,
+                                  bg=SURFACE)
+        self.thr_title.pack(side='left', padx=(0, 8))
+        self.thr_o_pre = tk.Label(row1, text='橙色预警 ≥', font=(F_UI, 10), fg=ORANGE_D,
+                                  bg=SURFACE)
+        self.thr_o_pre.pack(side='left', padx=(0, 0))
+        self.o_thr = tk.StringVar()
+        self.o_thr_entry = tk.Entry(row1, textvariable=self.o_thr, width=4, font=(F_NUM, 11),
+                                    bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
+                                    highlightbackground=LINE, highlightthickness=1, bd=0,
+                                    justify='center')
+        self.o_thr_entry.pack(side='left', padx=(8, 4), ipady=5)
+        self.thr_o_unit = tk.Label(row1, text='%', font=(F_UI, 9), fg=DIM, bg=SURFACE)
+        self.thr_o_unit.pack(side='left', padx=(0, 8))
+
+        self.thr_r_pre = tk.Label(row1, text='红色全屏 ≥', font=(F_UI, 10), fg=ACCENT_D,
+                                  bg=SURFACE)
+        self.thr_r_pre.pack(side='left')
+        self.r_thr = tk.StringVar(value='%g' % store['warn_red'])
+        self.r_thr_entry = tk.Entry(row1, textvariable=self.r_thr, width=4, font=(F_NUM, 11),
+                                    bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
+                                    highlightbackground=LINE, highlightthickness=1, bd=0,
+                                    justify='center')
+        self.r_thr_entry.pack(side='left', padx=(8, 4), ipady=5)
+        self.thr_r_unit = tk.Label(row1, text='%', font=(F_UI, 9), fg=DIM, bg=SURFACE)
+        self.thr_r_unit.pack(side='left', padx=(0, 8))
+
+        tk.Label(row1, text='间隔', font=(F_UI, 10), fg=MUTED, bg=SURFACE).pack(side='left')
+        self.ded = tk.StringVar(value='%g' % store['dedup_min'])
+        tk.Entry(row1, textvariable=self.ded, width=4, font=(F_NUM, 11),
+                 bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
+                 highlightbackground=LINE, highlightthickness=1, bd=0,
+                 justify='center').pack(side='left', padx=(8, 4), ipady=5)
+        tk.Label(row1, text='分钟', font=(F_UI, 9), fg=DIM, bg=SURFACE).pack(side='left', padx=(0, 10))
+
+        self.pause_var = tk.BooleanVar(value=False)
+        self.pause_btn = tk.Checkbutton(row1, text='暂停预警', variable=self.pause_var,
+                                        font=(F_UI, 10), fg=MUTED, bg=SURFACE2,
+                                        activebackground=SURFACE2, activeforeground=MUTED,
+                                        selectcolor=SURFACE2, indicatoron=False,
+                                        relief='flat', bd=0, padx=6, pady=5,
+                                        command=self._toggle_pause)
+        self.pause_btn.pack(side='left', padx=(0, 10))
+        Btn(row1, '应用', self.apply_cfg, width=4).pack(side='right', padx=(10, 0))
+        Btn(row1, '预览预警', self.test_alert, width=5).pack(side='right')
+
+        row2 = tk.Frame(b, bg=SURFACE)
+        row2.pack(fill='x', pady=(8, 0))
+        self.rule_new_btn = _mini_btn(row2, '＋ 新建规则', self.open_new_rule, primary=True)
+        self.rule_new_btn.pack(side='right', padx=(8, 0))
+        self.rule_mgr_btn = _mini_btn(row2, '规则管理', self.open_rule_manager)
+        self.rule_mgr_btn.pack(side='right', pady=0)
+        self.roi_rule_btn = _mini_btn(row2, 'ROI 规则', self.open_roi_rule_window)
+        self.roi_rule_btn.pack(side='right', pady=0, padx=(0, 6))
+        self.rule_label = tk.Label(row2, text=rules_brief(), font=(F_UI, 8), fg=MUTED,
+                                   bg=SURFACE, anchor='w', justify='left')
+        self.rule_label.pack(side='left', fill='x', expand=True, padx=(0, 10))
+        self._sync_thr_ui()
+
+        # 主体：预警 / 接近阈值列表（整行铺满，运行日志已独立为小窗）
+        main = tk.Frame(self, bg=BG)
+        main.pack(fill='both', expand=True, padx=30, pady=(0, 12))
+        listc = Card(main, pad=18)
+        listc.pack(fill='both', expand=True)
+        lb = listc.body
+        lh = tk.Frame(lb, bg=SURFACE)
+        lh.pack(fill='x', pady=(2, 12))
+        tk.Label(lh, text='各直播间预警任务（预算档位 / 占比 / 调控支付ROI）', font=(F_UI, 12, 'bold'),
+                 fg=TEXT, bg=SURFACE).pack(side='left')
+        self.go_btn = Btn(lh, '去改预算 →', self.jump_selected, primary=True)
+        self.go_btn.pack(side='right')
+        self.list_hint = tk.Label(lh, text='双击行同样可跳转', font=(F_UI, 9),
+                                  fg=DIM, bg=SURFACE)
+        self.list_hint.pack(side='right', padx=(0, 12))
+        hairline(lb, LINE).pack(fill='x', pady=(0, 8))
+        cols = ('直播间', '任务', '预算', '消耗', '占比', 'ROI', '余额', '触发规则')
+        self.tree = ttk.Treeview(lb, columns=cols, show='headings', style='Q.Treeview',
+                                 selectmode='browse')
+        for c, w, a in zip(cols, (120, 210, 88, 88, 70, 56, 92, 190),
+                           ('w', 'w', 'center', 'center', 'center', 'center', 'center', 'w')):
+            self.tree.heading(c, text=c)
+            self.tree.column(c, width=w, minwidth=60 if c not in ('任务', '触发规则') else 110,
+                             anchor=a, stretch=True)
+        self.tree.pack(fill='both', expand=True)
+        self.tree.bind('<Double-Button-1>', self.on_tree_double)
+        self.tree_rows = {}
+        self.tree.tag_configure('red', background='#FDECEC', foreground=ACCENT_D)
+        self.tree.tag_configure('orange', background=ORANGE_BG, foreground=ORANGE_D)
+        self.tree.tag_configure('near', background='#FAFBFC', foreground=MUTED)
+
+        # 底部
+        hairline(self, LINE).pack(fill='x', padx=30)
+        bottom = tk.Frame(self, bg=BG)
+        bottom.pack(fill='x', padx=30, pady=10)
+        tk.Label(bottom, text='数据仅在本机流转  ·  扩展复用现有登录态，无需重新登录',
+                 font=(F_UI, 9), fg=DIM, bg=BG).pack(side='left')
+        Btn(bottom, '退出', self.quit_app, width=6).pack(side='right')
+        Btn(bottom, '安装说明', self.show_help, width=8).pack(side='right', padx=(0, 8))
+        self.log_btn = Btn(bottom, '运行日志', self.toggle_log, width=8)
+        self.log_btn.pack(side='right', padx=(0, 8))
+
+        self.log_win = LogWindow(self)
+
+    def _reset_refresh_btn(self):
+        try:
+            btn = getattr(self, 'refresh_btn', None)
+            if btn is not None:
+                btn.configure(text='⟳ 立即刷新')
+        except Exception:
+            pass
+
+    def manual_refresh(self):
+        """「⟳ 立即刷新」：不等每 5 分钟一次的自动采集，立刻请各在线浏览器的扩展先 F5 刷新
+        监控页再采集上报一次（与定时轮次同一套流程：刷新后自动切到今天 + 调控中再读取）。"""
+        now = time.time()
+        if now - float(getattr(self, '_manual_refresh_at', 0) or 0) < 2.0:
+            return
+        self._manual_refresh_at = now
+        with lock:
+            _on = [m for m in store['monitors'].values() if mon_is_online(m, now)]
+            online_n = len(set(str(m.get('browser_id') or '') for m in _on))
+            total = len(store['monitors'])
+        try:
+            request_report(refresh=True)
+        except Exception:
+            write_crash_log('manual_refresh://n' + traceback.format_exc())
+        if online_n:
+            log('手动刷新：已通知 %d 个在线浏览器先 F5 刷新监控页再采集上报（约 10~25 秒后更新，不用等 5 分钟）'
+                % online_n)
+        else:
+            log('手动刷新：当前没有在线的浏览器扩展%s——请确认对应浏览器开着、扩展已启用并停在千川调控页'
+                % (('（已保存 %d 个账号）' % total) if total else ''))
+        try:
+            btn = getattr(self, 'refresh_btn', None)
+            if btn is not None:
+                btn.configure(text='⟳ 刷新中…')
+                self.after(20000, self._reset_refresh_btn)
+        except Exception:
+            pass
+        self.refresh()
+
+    def auto_update_extensions(self):
+        """「⟳ 自动更新扩展」：通知每个绑定账号的浏览器扩展立刻从磁盘重载到最新版，
+        然后逐个核对扩展上报的版本号（扩展 1.9.8+ 每次上报都带 extVer）：
+          · 自动重载成功的 → 日志逐个打 ✓；
+          · 还是旧版扩展（旧版不认识重载指令，无法远程更新）→ 自动在对应浏览器打开
+            chrome://extensions 扩展管理页，只需点一下卡片上的刷新图标（↻），
+            软件会持续观察并自动识别，以后更新就全自动了。"""
+        now = time.time()
+        if now - float(getattr(self, '_ext_update_at', 0) or 0) < 4.0:
+            return
+        self._ext_update_at = now
+        exp = ext_expected_version()
+        with lock:
+            targets = []
+            offline = []
+            seen = set()
+            for k, m in store['monitors'].items():
+                b = str(m.get('browser_id') or '').strip()
+                if not b or b in seen:
+                    continue
+                seen.add(b)
+                t = {'key': k, 'bid': b,
+                     'label': mon_display(m) or m.get('name') or b,
+                     'ver': str(m.get('ext_ver') or ''),
+                     'ua': str(m.get('ua') or '')}
+                # 离线浏览器（已关闭/超过一轮没上报）不参与自动更新，也不要去打开它的浏览器
+                if mon_is_online(m, now):
+                    targets.append(t)
+                else:
+                    offline.append(t)
+        try:
+            bids = enqueue_extension_reload([t['bid'] for t in targets])
+            with lock:
+                seqs = dict(store.get('ext_reload_seq') or {})
+        except Exception:
+            write_crash_log('auto_update_extensions:\n' + traceback.format_exc())
+            bids, seqs = [], {}
+        btn = getattr(self, 'ext_btn', None)
+        if offline:
+            log('自动更新扩展：%d 个绑定浏览器当前离线/未上报，已跳过（不会自动打开它们的浏览器）：%s'
+                % (len(offline), '、'.join(t['label'] for t in offline)))
+        if not targets or not bids:
+            if btn is not None:
+                btn.configure(text=('⚠ 没有在线浏览器可更新' if offline else '⚠ 没有可更新的浏览器'))
+                self.after(2500, self._reset_ext_btn)
+            log('自动更新扩展：当前没有在线浏览器可下发更新；请先打开需要更新的浏览器再点此按钮')
+            self.refresh()
+            return
+        # 每个在线浏览器都重新下发一次重载：即使卡片上显示的版本号已是最新，也让扩展从磁盘重新加载
+        # 一次（修复个别浏览器读到的还是旧代码、但版本号已变的情况）；重载后扩展会立刻上报 /hello 版本
+        already = []
+        pending = {t['bid']: t for t in targets}
+        self._ext_gen = int(getattr(self, '_ext_gen', 0) or 0) + 1
+        gen = self._ext_gen
+        st = {'gen': gen, 'start': now, 'exp': exp, 'targets': targets,
+              'pending': pending, 'ok': {t['bid']: t for t in already},
+              'offline_n': len(offline),
+              'seqs': seqs, 'stale_opened': set(),
+              'kicks': [2.0, 4.5, 7.5, 11.0, 15.0, 19.0], 'watch_until': 0,
+              'watch_kick': 0.0}
+        self._ext_update = st
+        if btn is not None:
+            btn.configure(text='⟳ 更新中 %d/%d' % (len(already), len(targets)))
+        log('自动更新扩展：目标版本 %s，已通知 %d 个在线浏览器重载扩展，正在逐个核对结果…'
+            % (exp, len(bids)))
+        if already:
+            log('自动更新扩展：%d 个在线浏览器已是 %s（无需更新）' % (len(already), exp))
+        if not pending:
+            self._ext_update = None
+            off_n = len(offline)
+            if btn is not None:
+                if off_n:
+                    btn.configure(text='✓ 在线 %d 个已是最新' % len(targets))
+                else:
+                    btn.configure(text='✓ 全部 %d 个已是最新' % len(targets))
+                self.after(4000, self._reset_ext_btn)
+            if off_n:
+                log('✓ 自动更新完成：%d 个在线浏览器均已是 %s（%d 个离线浏览器已跳过）'
+                    % (len(targets), exp, off_n))
+            else:
+                log('✓ 自动更新完成：%d/%d 个绑定浏览器的扩展均已是 %s' % (len(targets), len(targets), exp))
+            self.refresh()
+            return
+        self.refresh()
+        self.after(700, lambda g=gen: self._ext_update_tick(g))
+
+    def _ext_update_pick(self, st):
+        """核对 pending 里的浏览器：本次点击后已上报目标版本的，移入 ok 并返回。"""
+        exp = st['exp']
+        newly = []
+        with lock:
+            for bid in list(st['pending'].keys()):
+                t = st['pending'].get(bid) or {}
+                m = store['monitors'].get(t.get('key'))
+                if m is None:
+                    m = next((x for x in store['monitors'].values()
+                              if str(x.get('browser_id') or '') == bid), None)
+                if m is None:
+                    continue
+                if (str(m.get('ext_ver') or '') == exp and
+                        float(m.get('ext_ver_ts') or 0) >= st['start'] - 2):
+                    st['pending'].pop(bid, None)
+                    st['ok'][bid] = t
+                    newly.append(t)
+        return newly
+
+    def _ext_reload_acked(self, st, bid):
+        """该浏览器的扩展是否已经确认收到重载指令（1.9.6+ 的扩展会即时回 ack；
+        旧版扩展不认识重载指令，永远不会有 ack）。"""
+        seq = (st.get('seqs') or {}).get(bid)
+        if seq is None:
+            return False
+        with lock:
+            a = store['acks'].get(str(seq))
+        return bool(isinstance(a, dict) and a.get('action') == 'reload_extension')
+
+    def _ext_update_tick(self, gen=None):
+        st = getattr(self, '_ext_update', None)
+        if not st or (gen is not None and gen != st.get('gen')):
+            return
+        try:
+            now = time.time()
+            el = now - st['start']
+            for t in self._ext_update_pick(st):
+                log('✓ 扩展已更新：%s → %s' % (t['label'], st['exp']))
+            kicks = st.get('kicks') or []
+            while kicks and el >= kicks[0]:
+                kicks.pop(0)
+                try:
+                    request_report()
+                except Exception:
+                    pass
+            n_all = len(st['ok']) + len(st['pending'])
+            btn = getattr(self, 'ext_btn', None)
+            if btn is not None and st['pending']:
+                btn.configure(text='⟳ 更新中 %d/%d' % (len(st['ok']), n_all))
+            # 6 秒后仍没有重载确认（ack）的 → 一定是旧版扩展，立刻打开扩展管理页引导手动刷新一次
+            if el >= 6.0:
+                due = []
+                for bid in st['pending']:
+                    if bid in st['stale_opened']:
+                        continue
+                    if not self._ext_reload_acked(st, bid):
+                        due.append(bid)
+                if due:
+                    self._ext_update_stale(st, due, final=False)
+            if st['pending'] and el < 22.0:
+                self.after(800, lambda g=st['gen']: self._ext_update_tick(g))
+                return
+            if st['pending']:
+                left = [b for b in st['pending'] if b not in st['stale_opened']]
+                self._ext_update_stale(st, left or None, final=True)
+                return
+            self._ext_update = None
+            off_n = int(st.get('offline_n') or 0)
+            if btn is not None:
+                if off_n:
+                    btn.configure(text='✓ 在线 %d 个已更新' % n_all)
+                else:
+                    btn.configure(text='✓ 全部 %d 个已更新' % n_all)
+                self.after(4500, self._reset_ext_btn)
+            if off_n:
+                log('✓ 自动更新完成：%d 个在线浏览器已更新到 %s（%d 个离线浏览器已跳过，未自动打开）'
+                    % (n_all, st['exp'], off_n))
+            else:
+                log('✓ 自动更新完成：%d/%d 个绑定浏览器的扩展均已更新到 %s' % (n_all, n_all, st['exp']))
+            try:
+                request_report()
+            except Exception:
+                pass
+        except Exception:
+            write_crash_log('_ext_update_tick:\n' + traceback.format_exc())
+            self._ext_update = None
+            self.after(1500, self._reset_ext_btn)
+
+    def _ext_update_stale(self, st, only_bids=None, final=False):
+        """有一部分浏览器没自动更新成功（旧版扩展不认识重载指令）：
+        为这些浏览器自动打开 chrome://extensions（各自对应的个人资料窗口），并持续观察结果。"""
+        exp = st['exp']
+        bids = list(only_bids) if only_bids else list(st['pending'].keys())
+        fresh = [st['pending'][b] for b in bids if b in st['pending'] and b not in st['stale_opened']]
+        if fresh:
+            log('自动更新扩展：%d 个已成功更新到 %s；有 %d 个浏览器未自动生效（里面是旧版扩展，旧版不支持远程重载）'
+                % (len(st['ok']), exp, len(fresh)))
+            for t in fresh:
+                st['stale_opened'].add(t['bid'])
+            log('  → 正在为这 %d 个浏览器打开 chrome://extensions 扩展管理页：请点「千川调控预算监控」卡片上的刷新图标（↻）一次'
+                % len(fresh))
+            log('  （只需手动刷新这一次；升到 %s 后，以后再点「⟳ 自动更新扩展」全部都能自动完成）' % exp)
+            try:
+                threading.Thread(target=_ext_page_worker, daemon=True,
+                                 args=([{'label': t['label'], 'ua': t['ua'], 'bid': t['bid']}
+                                        for t in fresh],)).start()
+            except Exception:
+                pass
+        if not fresh and not final:
+            return
+        btn = getattr(self, 'ext_btn', None)
+        if btn is not None and st['pending']:
+            btn.configure(text='⚠ %d 个待手动刷新' % len(st['pending']))
+        if final:
+            st['watch_until'] = time.time() + 300
+            st['watch_kick'] = 0.0
+            self._ext_update = st
+            self.after(2500, lambda g=st['gen']: self._ext_watch_tick(g))
+
+    def _ext_watch_tick(self, gen=None):
+        """等待用户给旧版扩展点刷新图标期间：每 2.5 秒核对一次版本（并催新扩展上报），
+        全部更新后自动汇总提示。"""
+        st = getattr(self, '_ext_update', None)
+        if not st or (gen is not None and gen != st.get('gen')) or not st.get('watch_until'):
+            return
+        try:
+            now = time.time()
+            for t in self._ext_update_pick(st):
+                log('✓ 扩展已更新：%s → %s' % (t['label'], st['exp']))
+            n_all = len(st['ok']) + len(st['pending'])
+            btn = getattr(self, 'ext_btn', None)
+            if not st['pending']:
+                self._ext_update = None
+                off_n = int(st.get('offline_n') or 0)
+                if btn is not None:
+                    if off_n:
+                        btn.configure(text='✓ 在线 %d 个已更新' % n_all)
+                    else:
+                        btn.configure(text='✓ 全部 %d 个已更新' % n_all)
+                    self.after(5000, self._reset_ext_btn)
+                if off_n:
+                    log('✓ %d 个在线浏览器的扩展均已更新到 %s（%d 个离线浏览器已跳过，未自动打开）'
+                        % (n_all, st['exp'], off_n))
+                else:
+                    log('✓ 全部 %d 个绑定浏览器的扩展均已更新到 %s，以后可完全自动更新' % (n_all, st['exp']))
+                try:
+                    request_report()
+                except Exception:
+                    pass
+                return
+            if btn is not None:
+                btn.configure(text='⚠ %d 个待手动刷新' % len(st['pending']))
+            # 每 4 秒催一次上报：刚手动刷新完的浏览器，新扩展会立刻上报版本号被识别
+            if now - float(st.get('watch_kick') or 0) >= 4.0:
+                st['watch_kick'] = now
+                try:
+                    request_report()
+                except Exception:
+                    pass
+            if now > st['watch_until']:
+                left = '、'.join(t['label'] for t in st['pending'].values())
+                log('自动更新扩展：仍有 %d 个浏览器未刷新到 %s（%s）。请到对应浏览器 chrome://extensions 点一下本扩展的刷新图标（↻）；软件保持运行，刷新后会自动识别'
+                    % (len(st['pending']), st['exp'], left))
+                self._ext_update = None
+                self.after(4000, self._reset_ext_btn)
+                return
+            self.after(2500, lambda g=st['gen']: self._ext_watch_tick(g))
+        except Exception:
+            write_crash_log('_ext_watch_tick:\n' + traceback.format_exc())
+            self._ext_update = None
+            self.after(1500, self._reset_ext_btn)
+
+    def _reset_ext_btn(self):
+        if getattr(self, '_ext_update', None):
+            return
+        try:
+            self.ext_btn.configure(text='⟳ 自动更新扩展')
+        except Exception:
+            pass
+
+    def _kick_report_safe(self):
+        try:
+            request_report()
+        except Exception:
+            pass
+
+    def _toggle_pause(self):
+        on = self.pause_var.get()
+        self.pause_btn.configure(bg=ACCENT if on else SURFACE2,
+                                 fg='#FFFFFF' if on else MUTED,
+                                 selectcolor=ACCENT if on else SURFACE2,
+                                 activebackground=ACCENT if on else SURFACE2)
+        self.apply_cfg()
+
+    def _sync_thr_ui(self):
+        """主界面顶部输入框跟随「默认规则」：存在→显示其阈值/方式；被删除→清空并禁用。"""
+        with lock:
+            base = get_base_rule()
+            base = dict(base) if base else None
+        try:
+            if base is not None:
+                mode = 'remain' if base.get('mode') == 'remain' else 'pct'
+                self.thr_title.configure(text='默认规则')
+                self.thr_o_pre.configure(text=('橙色 余额<' if mode == 'remain' else '橙色预警 ≥'))
+                self.thr_r_pre.configure(text=('红色 余额<' if mode == 'remain' else '红色全屏 ≥'))
+                self.thr_o_unit.configure(text=('元' if mode == 'remain' else '%'))
+                self.thr_r_unit.configure(text=('元' if mode == 'remain' else '%'))
+                self.o_thr.set(_fmt_num(base.get('orange')))
+                self.r_thr.set(_fmt_num(base.get('red')))
+                self.o_thr_entry.configure(state='normal', bg=SURFACE2, fg=TEXT)
+                self.r_thr_entry.configure(state='normal', bg=SURFACE2, fg=TEXT)
+            else:
+                self.thr_title.configure(text='默认规则已删除')
+                self.thr_o_pre.configure(text='')
+                self.thr_r_pre.configure(text='')
+                self.thr_o_unit.configure(text='')
+                self.thr_r_unit.configure(text='')
+                self.o_thr.set('')
+                self.r_thr.set('')
+                self.o_thr_entry.configure(state='disabled', bg='#EEF1F4', fg=DIM)
+                self.r_thr_entry.configure(state='disabled', bg='#EEF1F4', fg=DIM)
+        except Exception:
+            pass
+
+    def apply_cfg(self):
+        with lock:
+            base = get_base_rule()
+            base = dict(base) if base else None
+        try:
+            d = float(self.ded.get())
+        except (TypeError, ValueError):
+            log('设置无效，请输入数字')
+            return
+        o = r = None
+        if base is not None:
+            try:
+                o = float(self.o_thr.get())
+                r = float(self.r_thr.get())
+            except (TypeError, ValueError):
+                log('设置无效，请输入数字')
+                return
+            if base.get('mode') == 'remain':
+                if not (0 <= r < o):
+                    log('设置无效：按剩余预算需满足 0 ≤ 红色预警 < 橙色预警')
+                    return
+            elif not (0 < o < r <= 100):
+                log('设置无效：需满足 0 < 橙色预警 < 红色预警 ≤ 100')
+                return
+        d = max(0.5, d)
+        paused = self.pause_var.get()
+        clears = []
+        with lock:
+            old_d, old_paused = store['dedup_min'], store['paused']
+            base_now = get_base_rule()
+            changed = False
+            if base_now is not None and o is not None and r is not None:
+                if (round(o, 4) != round(float(base_now.get('orange') or 0.0), 4)
+                        or round(r, 4) != round(float(base_now.get('red') or 0.0), 4)):
+                    base_now['orange'] = o
+                    base_now['red'] = r
+                    changed = True
+            if base_now is not None:
+                sync_warn_from_base()
+            store['dedup_min'] = d
+            store['paused'] = paused
+            rules_now = [dict(x) for x in (store.get('rules') or [])]
+            base_after = dict(base_now) if base_now is not None else None
+            # 立即按新阈值重算各直播间 + 总表，不等下一次上报
+            for key, mon in store['monitors'].items():
+                if not (mon.get('rows') or []):
+                    continue
+                r_hits, o_hits = classify(mon.get('rows') or [], store['warn_orange'],
+                                          store['warn_red'], rules_now)
+                mon['hits'] = r_hits
+                mon['orange'] = o_hits
+                if not r_hits:
+                    mon['last_alert_key'] = ''
+                    mon['last_alert_at'] = 0
+                    if mon.get('hl_key'):
+                        mon['hl_key'] = ''
+                        clears.append((key, mon.get('browser_id') or ''))
+                elif changed:
+                    # 阈值改了：红色名单按新阈值重新评估，等下一次上报按新名单重新提醒
+                    mon['last_alert_key'] = ''
+                    mon['last_alert_at'] = 0
+                    mon['hl_key'] = ''
+            rebuild_aggregates()
+            agg_red = len(store['hits'])
+            dirty = (changed or round(d, 4) != round(old_d, 4) or paused != old_paused)
+        for key, bid0 in clears:
+            try:
+                enqueue_clear(bid0, key)
+            except Exception:
+                pass
+        if dirty:
+            try:
+                save_snapshot()
+            except Exception:
+                pass
+        if base_after is None:
+            base_txt = '默认规则已删除（未命中任何规则的任务不预警）'
+        elif base_after.get('mode') == 'remain':
+            base_txt = '默认规则：剩余预算 <%g 元 橙 / <%g 元 红' % (
+                base_after.get('orange'), base_after.get('red'))
+        else:
+            base_txt = '默认规则：占比 ≥%g%% 橙 / ≥%g%% 红' % (
+                base_after.get('orange'), base_after.get('red'))
+        log('设置已应用 · %s · 去重 %.1f 分钟 / 暂停=%s · 当前规则：%s'
+            % (base_txt, d, paused,
+               '；'.join(rule_line_short(x) for x in rules_now) or '无'))
+        self._sync_thr_ui()
+        try:
+            self.rule_label.configure(text=rules_brief())
+        except Exception:
+            pass
+        if clears:
+            log('阈值调整后红色预警已解除：已清除 %d 个直播间的页面高亮标记' % len(clears))
+        if agg_red == 0:
+            self.close_alert_if_open()
+        self.refresh()
+        if changed:
+            # 请扩展立刻重新采集一次，按新阈值刷新预警（只读）
+            try:
+                request_report()
+            except Exception:
+                pass
+
+
+    def test_alert(self, auto_close_ms=20000):
+        demo = [
+            {'name': '【预览】20261217_素材追投_示例', 'id': 'TEST001', 'budget': 1100.0, 'cost': 836.0,
+             'plan': '', 'page': '', 'live': '示例直播间 A', 'account': '示例千川户', 'monitor': 'demo'},
+            {'name': '【预览】另一条计划任务', 'id': 'TEST002', 'budget': 300.0, 'cost': 228.0,
+             'plan': '', 'page': '', 'live': '示例直播间 B', 'account': '示例千川户', 'monitor': 'demo'},
+        ]
+        # 用当前规则实时算示例任务的触发规则标签，改完规则后预览也同步变化
+        classify(demo, store['warn_orange'], store['warn_red'])
+        self.pop_alert(demo)
+        log('已弹出预览红色全屏预警（示例数据，非真实命中）')
+        if auto_close_ms:
+            self.after(auto_close_ms, self.close_alert_if_open)
+
+    def open_roi_rule_window(self):
+        """「ROI 规则」：调控支付ROI 预警规则管理（独立设置，和预算档位规则分开）。"""
+        w = getattr(self, 'roi_rule_win', None)
+        try:
+            if w is not None and w.winfo_exists():
+                w.deiconify()
+                w.lift()
+                w.focus_force()
+                w.render()
+                return
+        except Exception:
+            pass
+        try:
+            self.roi_rule_win = RoiRuleManagerWindow(self, self)
+        except Exception:
+            write_crash_log('open_roi_rule_window:\n' + traceback.format_exc())
+
+    def save_roi_rule(self, rule):
+        """新增 / 更新一条 ROI 规则并立即重算。"""
+        with lock:
+            lst = [dict(x) for x in (store.get('roi_rules') or []) if isinstance(x, dict)]
+            found = False
+            for i, x in enumerate(lst):
+                if x.get('id') == rule.get('id'):
+                    lst[i] = dict(rule)
+                    found = True
+                    break
+            if not found:
+                lst.append(dict(rule))
+            store['roi_rules'] = lst
+        self.apply_roi_change('ROI 规则已保存：' + roi_rule_desc(rule))
+
+    def delete_roi_rule(self, rid):
+        with lock:
+            store['roi_rules'] = [x for x in (store.get('roi_rules') or [])
+                                  if not (isinstance(x, dict) and x.get('id') == rid)]
+        self.apply_roi_change('ROI 规则已删除')
+
+    def toggle_roi_rule(self, rid):
+        on = None
+        with lock:
+            for x in (store.get('roi_rules') or []):
+                if isinstance(x, dict) and x.get('id') == rid:
+                    x['enabled'] = not bool(x.get('enabled', True))
+                    on = x['enabled']
+                    break
+        self.apply_roi_change('ROI 规则已%s' % ('启用' if on else '停用'))
+
+    def apply_roi_change(self, note='ROI 规则已更新'):
+        """ROI 规则变化后：立即按新规则重算各直播间预警并刷新界面。"""
+        with lock:
+            o, r = store['warn_orange'], store['warn_red']
+            rules_now = [dict(x) for x in (store.get('rules') or [])]
+            for key, mon in store['monitors'].items():
+                rows = mon.get('rows') or []
+                if rows:
+                    r_hits, o_hits = classify(rows, o, r, rules_now)
+                    mon['hits'] = r_hits
+                    mon['orange'] = o_hits
+            rebuild_aggregates()
+            hits_list = [dict(x) for x in store['hits']]
+            red_pct = store['warn_red']
+        try:
+            save_snapshot()
+        except Exception:
+            pass
+        try:
+            self.rule_label.configure(text=rules_brief())
+        except Exception:
+            pass
+        log(note)
+        if not hits_list:
+            self.close_alert_if_open()
+        elif self.alert_win is not None:
+            try:
+                self.alert_win.update_hits(hits_list, red_pct)
+            except Exception:
+                pass
+        self.refresh()
+        try:
+            w = getattr(self, 'roi_rule_win', None)
+            if w is not None and w.winfo_exists():
+                w.render()
+        except Exception:
+            pass
+        try:
+            request_report()
+        except Exception:
+            pass
+
+    def open_rule_manager(self):
+        if self.rule_win is not None:
+            try:
+                if self.rule_win.winfo_exists():
+                    self.rule_win.deiconify()
+                    self.rule_win.lift()
+                    self.rule_win.focus_force()
+                    return
+            except Exception:
+                pass
+            self.rule_win = None
+        try:
+            self.rule_win = RuleManagerWindow(self, self)
+        except Exception:
+            write_crash_log('open_rule_manager://n' + traceback.format_exc())
+
+    def open_new_rule(self):
+        """主界面「＋ 新建规则」：打开规则管理并直接弹出新建规则表单。"""
+        self.open_rule_manager()
+        win = self.rule_win
+        if win is None:
+            return
+        try:
+            win.add_rule()
+        except Exception:
+            write_crash_log('open_new_rule://n' + traceback.format_exc())
+
+    def apply_rules_change(self, note='规则已更新'):
+        """规则新建 / 编辑 / 删除后：立即重算全部直播间、持久化、通知扩展重新采集并刷新界面。"""
+        clears = []
+        with lock:
+            sync_warn_from_base()
+            rules_now = [dict(x) for x in (store.get('rules') or [])]
+            o, r = store['warn_orange'], store['warn_red']
+            for key, mon in store['monitors'].items():
+                rows = mon.get('rows') or []
+                had = bool(mon.get('hits') or mon.get('hl_key') or mon.get('last_alert_key'))
+                if rows:
+                    r_hits, o_hits = classify(rows, o, r, rules_now)
+                    mon['hits'] = r_hits
+                    mon['orange'] = o_hits
+                mon['last_alert_key'] = ''
+                mon['last_alert_at'] = 0
+                mon['hl_key'] = ''
+                if had:
+                    clears.append((key, mon.get('browser_id') or ''))
+            rebuild_aggregates()
+            hits_list = [dict(x) for x in store['hits']]
+            red_pct = store['warn_red']
+        for key, bid0 in clears:
+            try:
+                enqueue_clear(bid0, key)
+            except Exception:
+                pass
+        try:
+            save_snapshot()
+        except Exception:
+            pass
+        self._sync_thr_ui()
+        try:
+            self.rule_label.configure(text=rules_brief())
+        except Exception:
+            pass
+        log('%s · 当前规则：%s'
+            % (note, '；'.join(rule_line_short(x) for x in rules_now) or '无（所有任务不预警）'))
+        if clears:
+            log('规则变更后已清除 %d 个直播间的旧高亮标记，下一次上报按新规则重新判断' % len(clears))
+        if not hits_list:
+            self.close_alert_if_open()
+        elif self.alert_win is not None:
+            try:
+                self.alert_win.update_hits(hits_list, red_pct)
+            except Exception:
+                write_crash_log('rules alert sync://n' + traceback.format_exc())
+        self.refresh()
+        try:
+            request_report()
+        except Exception:
+            pass
+
+    def show_help(self):
+        messagebox.showinfo('扩展安装 / 跳转说明',
+            '【多直播间 / 个人资料 / 标签分组】\n'
+            '· 按 Chrome 个人资料区分：多个 Chrome 个人资料（多开 Profile）各自登录一个直播间千川账号，\n'
+            '  每个个人资料各装一次本扩展 —— 每个个人资料各自是独立直播间（各自的扩展身份不同，互不合并、互不混入）；\n'
+            '· 按标签分组区分：同一个 Chrome 个人资料里也可以新建多个标签分组、分别登录不同的千川账号：\n'
+            '  一个标签分组 = 一张独立监控卡片（扩展按标签分组名区分，分组里的页都算这个直播间；\n'
+            '  不在任何分组里的页按户ID区分），同一个千川户放在不同分组也各算一个直播间，\n'
+            '  各自显示余额、直播间、计划条数、任务与预警，互不混入（卡片户ID 后会标出所在分组名）；\n'
+            '  请让每个标签分组里都保留一个「投放管理 → 调控」列表页。\n'
+            '· 每个直播间（每个个人资料里的每个标签分组 / 每个千川账号）各自每 5 分钟上报一次（每轮先把监控页 F5 刷新一次再读取，保证数据准确），软件按直播间分别显示为独立的监控卡片；\n'
+            '· 每一轮都只显示本轮新检测到的数据：某浏览器到下一轮时间还没上报（例如浏览器被关闭），\n'
+            '  卡片会立刻清空上一轮的余额、计划条数、任务数和「直播中」状态，改为显示「离线 · 未检测到新数据」，\n'
+            '  不会再沿用旧数据；重新打开浏览器并上报后自动恢复显示新数据。\n'
+            '· 红色全屏预警时只调动命中任务所在的那个浏览器窗口，不会切错直播间。\n'
+            '  多浏览器使用时，每个浏览器都要各加载一次本扩展（或点刷新图标更新到最新版）。\n\n'
+            '【已保存账号：保存 / 删除 / 开始监控】\n'
+            '· 所有添加过的账号（浏览器上报过的千川户）都会自动保存，关掉浏览器或重启软件后\n'
+            '  仍然保留账号卡片；账号没有打开/没有监控时卡片右下角显示「▶ 开始监控」。\n'
+            '· 点「▶ 开始监控」：自动打开（或激活）该账号上次监控的千川调控页（日期自动改今天），\n'
+            '  浏览器在线时由扩展直接开标签并保持最大化；浏览器没开时自动用该账号自己的\n'
+            '  Chrome 个人资料（多开 Profile）启动浏览器打开该页。\n'
+            '· 监控账号栏右侧「⟳ 立即刷新」：手动刷新 —— 不等 5 分钟一次的自动采集，马上让各在线浏览器\n'
+            '  的扩展先 F5 刷新监控页再采集上报（约 10~25 秒后更新；自动采集仍保持每 5 分钟一次，不受影响）。\n'
+            '· 监控账号栏右侧「⟳ 自动更新扩展」：一键把每个绑定账号的浏览器扩展更新到最新版，并逐个核对结果：\n'
+            '  成功的会在日志打 ✓、账号卡片底部显示「扩展 1.10.0」；若某个浏览器里还是旧版扩展\n'
+            '  （旧版不认识自动重载指令，无法远程更新），软件会自动为它打开 chrome://extensions 扩展管理页，\n'
+            '  只需点一下本扩展卡片上的刷新图标（↻）即升到最新（仅手动这一次），软件会自动识别并汇总；\n'
+            '  升级完成后，以后所有浏览器都能一键自动更新。卡片底部显示橙字「待更新」表示该浏览器还没刷新到最新版。\n'
+            '· 右上角连接状态：绿点 ● = 在线数，红点 ● = 掉线数（全部在线显示绿点「监控中」，\n'
+            '  全部掉线显示红点「全部掉线」），在线 / 掉线用颜色和文字分开，一眼区分。\n'
+            '· 直播间名只取当前千川户页面顶部绑定的那一个；一个浏览器只显示一个直播间，\n'
+            '  不会把同浏览器里别的千川户 / 别的抖音号拼进来（旧扩展的串名会自动纠正）。\n'
+            '· 点卡片右上角「删除」可选「删除（可恢复）」或「彻底删除（不可恢复）」：删除后即使它的浏览器还开着也会忽略上报；\n'
+            '  「彻底删除」会把这个直播间的存档信息永久删掉（不留恢复记录），适合清理别人电脑带过来的存档。\n'
+            '· 每张卡片下方有「暂停预警」「暂停监控」两个单独按钮：暂停预警只停该直播间的红/橙提醒\n'
+            '  （仍继续监控采集）；暂停监控则该浏览器扩展停止采集上报、也不参与预警，点「恢复监控」恢复。\n'
+            '· 卡片右侧单独显示该账号「控成本计划 X 条 · 放量计划 Y 条」：只统计追投计划（不统计主计划），\n'
+            '  按调控表「追投方式」列区分（控成本追投 = 控成本计划，放量追投 = 放量计划），只数「调控中」的行；\n'
+            '  监控时自动清空顶部「追投方式」筛选，保证两类计划同时显示。\n'
+            '· 预警列表 / 全屏提醒 / 页面横幅上的计划名称前会标注【控成本】或【放量】。\n'
+            '· 右上角「＋ 添加账号」：可一键打开千川后台去登录/打开新账号（进入调控页后自动保存），\n'
+            '  也能查看并「恢复 / 彻底删除」已删除的账号，以及「⚠ 彻底删除全部存档」。\n'
+            '· 顶部「🔍 一键识别」：扫描本机装了本扩展的 Chrome / Edge 个人资料，并请它们立刻扫描当前打开的\n'
+            '  千川网页来区分直播间（一个个人资料 / 一个标签分组 = 一个直播间；没打开的个人资料先打开再扫）。\n\n'
+            '【预警规则（可自定义：主界面「＋ 新建规则」/「规则管理」）】\n'
+            '· 每条规则可选「调控预算范围」：下限（大于 / 大于等于 / 不限制）～ 上限\n'
+            '  （小于 / 小于等于 / 不限制），再选「监控方式」：按消耗占比（%）或按剩余预算（元），\n'
+            '  并分别设置橙色（软件内）/ 红色（全屏）阈值。\n'
+            '· 默认档位：预算<200：占比 ≥40%橙 / ≥50%红；预算>1000：剩余 <500橙 / <300红；\n'
+            '  预算>2000：剩余 <800橙 / <500红（范围更窄，优先于 >1000 档）。\n'
+            '· 默认规则（全部预算兜底）：未命中其他规则的任务按它判断（初始按占比 ≥50%橙 / ≥70%红，\n'
+            '  当前阈值以软件顶部「默认规则」显示为准）。\n'
+            '  它就在「规则管理」底部，同样可编辑（改范围 / 方式 / 阈值）或删除；删除后未命中任何\n'
+            '  规则的任务不再预警，可点「恢复默认规则」找回。主界面顶部「默认规则」输入框可直接改\n'
+            '  它的阈值（改完点「应用」立即生效并记住；默认规则被删除时该输入框会禁用）。\n'
+            '· 多条规则同时命中时，优先使用范围更窄的那条。\n'
+            '· 点「＋ 新建规则」直接填表保存；「规则管理」里可查看 / 编辑 / 删除任意规则，\n'
+            '  保存后立即按新规则重算全部直播间并通知扩展重新采集。\n'
+            '· 剩余预算 = 调控预算 − 追投消耗。\n'
+            '· 调控支付ROI 预警（独立规则，主界面「ROI 规则」按钮；可建多条，和预算档位规则分开）：\n'
+            '  每条规则可设「消耗前提」（调控消耗 > X 元才判这条规则，0/留空=不限制）+ 两种预警条件之一：\n'
+            '   ① 调控支付ROI 低于阈值：ROI ≤ 橙 / ≤ 红（需 0 < 红 ≤ 橙）；\n'
+            '   ② 调控支付ROI 比上一轮下降：较上一轮（上一次上报）下降 ≥ 橙% / ≥ 红%（需 0 < 橙 < 红）；\n'
+            '  任一规则达红色 → 全屏红框＋顶部提醒条；否则达橙色 → 软件内橙色。未命中即不预警。\n'
+            '  它和预算档位规则各自独立、互不影响；ROI 取自「投放管理 → 调控」表的「调控支付ROI」列\n'
+            '  （没这一列 / 单元格为「—」的任务不判 ROI；上一轮没有该任务数据时不判「下降」规则）。\n'
+            '· 橙色预警仅软件内高亮；红色预警全屏红色光晕提醒，并自动把该直播间浏览器切到\n'
+            '  监控的调控计划列表、保持最大化、圈选命中任务（列表最后一列显示触发规则）。\n'
+            '· 加预算后（占比/余额回落到红线以下）：下一次上报（≤5 分钟）自动收起全屏提醒，\n'
+            '  并清掉页面上的高亮圈选与顶部横幅，不会继续重复标记。\n\n'
+            '【为什么「去改预算」没跳到千川窗口？】\n'
+            '自动切换窗口/标签/圈选任务行依赖 Chrome 扩展；\n'
+            '扩展未加载时只能把浏览器窗口置前，无法定位到具体标签。\n\n'
+            '最简安装（一次性）：\n'
+            '1. 双击本目录下的「1_先安装扩展.bat」，它会把扩展路径复制到剪贴板\n'
+            '   并打开 chrome://extensions\n'
+            '2. 右上角开启「开发者模式」\n'
+            '3. 点「加载已解压的扩展程序」，在文件夹框 Ctrl+V 粘贴路径，回车\n'
+            '4. 若之前已加载过旧版，直接点该扩展卡片上的「刷新」图标即可\n'
+            '5. 刷新一次千川后台页面（不必重新登录），状态灯变「监控中」即生效\n\n'
+            '之后：\n'
+            '· 预警条每条命中任务旁都有「去改预算 →」，点它即可\n'
+            '  自动切到该直播间浏览器里监控的调控计划列表标签、保持最大化并圈选该任务行；\n'
+            '· 主面板选中行后点「去改预算 →」或双击行同样生效。')
+
+    def jump_and_mark(self, row, alert=None):
+        """点击去改预算：关闭预警 → 登记指令（带监控标签 tab_id）→ 由该直播间的扩展
+        直接切到监控的调控计划列表标签、保持最大化并圈选；不再用系统 API 拉窗口/改窗口状态。"""
+        cmd = enqueue_command(row, action='focus', maximized=True)
+        if alert is not None:
+            alert.close()
+        elif self.alert_win is not None:
+            self.alert_win.close()
+        name = row.get('name') or row.get('id') or '未命名任务'
+        log('去改预算 #%d · %s · 余额 %s'
+            % (cmd['seq'], name, ('%.2f' % row['balance']) if row.get('balance') is not None else '—'))
+        log('已通知该直播间扩展：切到监控的调控计划列表标签并保持最大化 · 指令 #%d' % cmd['seq'])
+        threading.Thread(target=_watch_jump, args=(cmd['seq'], name), daemon=True).start()
+
+    def jump_selected(self):
+        sel = self.tree.selection()
+        row = self.tree_rows.get(sel[0]) if sel else None
+        if row is None:
+            kids = self.tree.get_children()
+            row = self.tree_rows.get(kids[0]) if kids else None
+        if row is None:
+            log('暂无可跳转的命中任务')
+            return
+        self.jump_and_mark(row)
+
+    def on_tree_double(self, _event):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        row = self.tree_rows.get(sel[0])
+        if row:
+            self.jump_and_mark(row)
+
+    # ── 顶部：每个已保存账号 / 直播间 一张独立监控卡 ──────────
+    def _make_monitor_card(self, m):
+        key = m['key']
+        card = Card(self.ov, height=212, pad=14, radius=14)
+        b = card.body
+        top = tk.Frame(b, bg=SURFACE)
+        top.pack(fill='x')
+        dot = tk.Label(top, text='●', font=(F_NUM, 9), fg=DIM, bg=SURFACE)
+        dot.pack(side='left', padx=(0, 6))
+        live = tk.Label(top, text='—', font=(F_UI, 12, 'bold'), fg=TEXT, bg=SURFACE)
+        live.pack(side='left')
+        pill = tk.Label(top, text='', font=(F_UI, 8, 'bold'), fg=MUTED, bg=SURFACE2, padx=5, pady=1)
+        pill.pack(side='left', padx=(8, 0))
+        del_l = tk.Label(top, text='删除', font=(F_UI, 8), fg=DIM, bg=SURFACE,
+                         padx=4, pady=1, cursor='hand2')
+        del_l.pack(side='right')
+        del_l.bind('<Button-1>', lambda e, k=key: self.delete_account(k))
+        del_l.bind('<Enter>', lambda e, w=del_l: w.configure(fg=ACCENT_D))
+        del_l.bind('<Leave>', lambda e, w=del_l: w.configure(fg=DIM))
+        state = tk.Label(top, text='', font=(F_UI, 9), fg=MUTED, bg=SURFACE)
+        state.pack(side='right', padx=(0, 8))
+
+        mid = tk.Frame(b, bg=SURFACE)
+        mid.pack(fill='x', pady=(7, 0))
+        left = tk.Frame(mid, bg=SURFACE)
+        left.pack(side='left')
+        nmrow = tk.Frame(left, bg=SURFACE)
+        nmrow.pack(anchor='w')
+        acct = tk.Label(nmrow, text='—', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE)
+        acct.pack(side='left')
+        mode = tk.Label(nmrow, text='', font=(F_UI, 8, 'bold'), fg=ACCENT_D, bg='#FDECEC', padx=5, pady=1)
+        mode.pack(side='left', padx=(8, 0))
+        aavid_l = tk.Label(left, text='', font=(F_UI, 8), fg=DIM, bg=SURFACE)
+        aavid_l.pack(anchor='w', pady=(3, 0))
+
+        right = tk.Frame(mid, bg=SURFACE)
+        right.pack(side='right')
+        bcol = tk.Frame(right, bg=SURFACE)
+        bcol.pack(side='left', padx=(0, 10))
+        tk.Label(bcol, text='可用余额(元)', font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(anchor='e')
+        bal = tk.Label(bcol, text='—', font=(F_NUM, 13, 'bold'), fg=TEXT, bg=SURFACE)
+        bal.pack(anchor='e')
+        dcol = tk.Frame(right, bg=SURFACE)
+        dcol.pack(side='left')
+        tk.Label(dcol, text='日预算(元)', font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(anchor='e')
+        day = tk.Label(dcol, text='—', font=(F_NUM, 10, 'bold'), fg=TEXT, bg=SURFACE)
+        day.pack(anchor='e', pady=(3, 0))
+
+        # 每个直播间单独操作：暂停预警（仍监控采集，只是不弹红/橙提醒）/ 暂停监控（不再采集上报）
+        act = tk.Frame(b, bg=SURFACE)
+        act.pack(fill='x', pady=(7, 0))
+        alert_btn = tk.Label(act, text='暂停预警', font=(F_UI, 8), fg=MUTED, bg=SURFACE2,
+                             padx=7, pady=2, cursor='hand2')
+        alert_btn.pack(side='left')
+        alert_btn.bind('<Button-1>', lambda e, k=key: self.toggle_alert_pause(k))
+        mon_btn = tk.Label(act, text='暂停监控', font=(F_UI, 8), fg=MUTED, bg=SURFACE2,
+                           padx=7, pady=2, cursor='hand2')
+        mon_btn.pack(side='left', padx=(6, 0))
+        mon_btn.bind('<Button-1>', lambda e, k=key: self.toggle_mon_pause(k))
+        plan_l = tk.Label(act, text='', font=(F_UI, 8), fg=MUTED, bg=SURFACE)
+        plan_l.pack(side='right')
+
+        bottom = tk.Frame(b, bg=SURFACE)
+        bottom.pack(fill='x', pady=(7, 0))
+        upd = tk.Label(bottom, text='', font=(F_UI, 8), fg=DIM, bg=SURFACE)
+        upd.pack(side='left')
+        extv = tk.Label(bottom, text='', font=(F_UI, 8), fg=DIM, bg=SURFACE)
+        extv.pack(side='left', padx=(8, 0))
+        red_l = tk.Label(bottom, text='', font=(F_UI, 8, 'bold'), bg=SURFACE2, padx=5, pady=1)
+        red_l.pack(side='right')
+        orange_l = tk.Label(bottom, text='', font=(F_UI, 8, 'bold'), bg=SURFACE2, padx=5, pady=1)
+        orange_l.pack(side='right', padx=(0, 6))
+        tasks_l = tk.Label(bottom, text='', font=(F_UI, 8), fg=MUTED, bg=SURFACE)
+        tasks_l.pack(side='right', padx=(0, 8))
+        # 「开始监控」按钮：未打开 / 浏览器没开时显示（默认先不显示，由 _render_monitors 控制显隐）
+        start_btn = tk.Label(bottom, text='▶ 开始监控', font=(F_UI, 9, 'bold'),
+                             fg='#FFFFFF', bg=ACCENT, padx=9, pady=2, cursor='hand2')
+        start_btn.bind('<Button-1>', lambda e, k=key: self.start_monitor(k))
+        start_btn.bind('<Enter>', lambda e, w=start_btn: w.configure(bg=ACCENT_D)
+                       if str(w.cget('cursor')) == 'hand2' else None)
+        start_btn.bind('<Leave>', lambda e, w=start_btn: w.configure(bg=ACCENT)
+                       if str(w.cget('cursor')) == 'hand2' else None)
+        return {
+            'card': card, 'dot': dot, 'live': live, 'pill': pill, 'state': state,
+            'acct': acct, 'mode': mode, 'aavid': aavid_l, 'bal': bal, 'day': day,
+            'upd': upd, 'extv': extv, 'tasks': tasks_l, 'orange': orange_l, 'red': red_l,
+            'start': start_btn, 'del': del_l,
+            'alert_btn': alert_btn, 'mon_btn': mon_btn, 'plan': plan_l,
+        }
+
+    def _set_card_mode(self, w, start_shown, opening=False):
+        """在「监控中」（显示 任务/橙/红 徽标）与「未监控」（显示 开始监控 按钮）间切换。"""
+        if start_shown:
+            for kk in ('tasks', 'orange', 'red'):
+                if w[kk].winfo_manager():
+                    w[kk].pack_forget()
+            if not w['start'].winfo_manager():
+                w['start'].pack(side='right')
+            if opening:
+                w['start'].configure(text='打开中…', bg=SURFACE2, fg=MUTED, cursor='watch')
+            else:
+                w['start'].configure(text='▶ 开始监控', bg=ACCENT, fg='#FFFFFF', cursor='hand2')
+        else:
+            if w['start'].winfo_manager():
+                w['start'].pack_forget()
+            if not w['red'].winfo_manager():
+                w['red'].pack(side='right')
+                w['orange'].pack(side='right', padx=(0, 6))
+                w['tasks'].pack(side='right', padx=(0, 8))
+
+    def _render_monitors(self, mons, now):
+        keys = [m['key'] for m in mons]
+        if keys != self._mon_keys:
+            for w in self.ov.winfo_children():
+                w.destroy()
+            self.mon_cards = {}
+            self._mon_keys = keys
+            n = len(mons)
+            cols = 1 if n <= 1 else 2
+            self._mon_cols = cols
+            for c in range(2):
+                self.ov.grid_columnconfigure(c, weight=1 if c < cols else 0, uniform='mon')
+            if not mons:
+                ph = Card(self.ov, height=96, pad=16)
+                ph.grid(row=0, column=0, sticky='nsew')
+                tk.Label(ph.body, text='暂无已保存账号 · 在浏览器打开千川「投放管理 → 调控」页并启用扩展会自动添加，也可点右上角「＋ 添加账号」',
+                         font=(F_UI, 10), fg=DIM, bg=SURFACE).pack(anchor='w')
+                return
+            for i, m in enumerate(mons):
+                card_w = self._make_monitor_card(m)
+                r, c = divmod(i, cols)
+                card_w['card'].grid(row=r, column=c, sticky='nsew',
+                                    padx=(0 if c == 0 else 12, 0),
+                                    pady=(0 if r == 0 else 12, 0))
+                self.mon_cards[m['key']] = card_w
+
+        for m in mons:
+            w = self.mon_cards.get(m['key'])
+            if not w:
+                continue
+            title = mon_display(m)
+            if len(title) > 14:
+                title = title[:13] + '…'
+            w['live'].configure(text=title)
+
+            online = bool(m.get('online'))
+            has_mon = bool(m.get('has_monitor_page'))
+            opening = bool(m.get('opening'))
+            mon_paused = bool(m.get('mon_paused'))
+            alert_paused = bool(m.get('alert_paused'))
+            refreshing = bool(m.get('refreshing'))
+            monitoring = online and has_mon
+            last = m.get('last_ts') or 0
+            age = (now - last) if last else None
+
+            lives = m.get('lives') or []
+            sts = [str(lv.get('status') or '') for lv in lives]
+            live_on = any(('直播中' in s) or ('正在直播' in s) for s in sts)
+            if live_on:
+                w['pill'].configure(text=' 直播中 ', fg='#FFFFFF', bg=ACCENT)
+            elif lives:
+                w['pill'].configure(text=' ' + (sts[0] or '在投')[:6] + ' ', fg=MUTED, bg=SURFACE2)
+            elif mon_paused:
+                w['pill'].configure(text=' 已暂停 ', fg=AMBER, bg=SURFACE2)
+            elif last and not online:
+                # 本轮没收到新数据（浏览器已关闭/扩展未运行）：不沿用旧的「直播中」
+                w['pill'].configure(text=' 离线 ', fg=ACCENT_D, bg='#FDECEC')
+            else:
+                w['pill'].configure(text=' 未检测到 ', fg=MUTED, bg=SURFACE2)
+
+            self._set_card_mode(w, start_shown=(not monitoring and not mon_paused),
+                                opening=opening and not monitoring and not mon_paused)
+            if mon_paused:
+                w['dot'].configure(fg=AMBER)
+                w['state'].configure(text='监控已暂停', fg=AMBER)
+            elif monitoring and alert_paused:
+                w['dot'].configure(fg=AMBER)
+                w['state'].configure(text='监控中 · 预警已暂停', fg=AMBER)
+            elif monitoring and refreshing:
+                w['dot'].configure(fg=AMBER)
+                w['state'].configure(text='本轮刷新中 · 等待新数据', fg=AMBER)
+            elif monitoring:
+                w['dot'].configure(fg=GREEN)
+                w['state'].configure(text='监控中 · 每 %d 分钟 1 次' % SCAN_PERIOD_MIN, fg=GREEN)
+            elif opening:
+                w['dot'].configure(fg=AMBER)
+                w['state'].configure(text='正在打开调控页…', fg=AMBER)
+            elif online:
+                w['dot'].configure(fg=AMBER)
+                w['state'].configure(text='未打开调控页', fg=AMBER)
+            elif last:
+                w['dot'].configure(fg=ACCENT)
+                w['state'].configure(text='离线 · 未检测到新数据', fg=ACCENT_D)
+            else:
+                w['dot'].configure(fg=DIM)
+                w['state'].configure(text='未监控', fg=MUTED)
+
+            nm = m.get('name') or '—'
+            if len(nm) > 12:
+                nm = nm[:11] + '…'
+            w['acct'].configure(text=nm)
+            mode = str(m.get('mode') or '')
+            if mode:
+                w['mode'].configure(text=' ' + mode + ' ', bg='#FDECEC', fg=ACCENT_D)
+            else:
+                w['mode'].configure(text='', bg=SURFACE, fg=SURFACE)
+            aavid = m.get('aavid') or ''
+            gtitle = str(m.get('group_title') or '').strip()
+            atxt = ('户ID ' + aavid) if aavid else '户ID —'
+            if gtitle:
+                atxt += ' · 分组「%s」' % (gtitle[:10] + ('…' if len(gtitle) > 10 else ''))
+            w['aavid'].configure(text=atxt)
+
+            bal = m.get('balance')
+            if bal is not None:
+                try:
+                    bv = float(bal)
+                    w['bal'].configure(text='¥ %s' % ('{:,.2f}'.format(bv) if abs(bv) >= 1000 else '%.2f' % bv))
+                except (TypeError, ValueError):
+                    w['bal'].configure(text='—')
+            else:
+                w['bal'].configure(text='—')
+            daily = str(m.get('daily') or '')
+            if daily == '不限':
+                w['day'].configure(text='不限')
+            elif daily:
+                w['day'].configure(text=daily if daily.startswith('¥') else '¥ ' + daily)
+            else:
+                w['day'].configure(text='—')
+
+            if last:
+                if refreshing and not alert_paused:
+                    w['upd'].configure(text='本轮刷新中 · 等待 %s 的新数据'
+                                            % datetime.fromtimestamp(last).strftime('%H:%M:%S'))
+                elif monitoring:
+                    w['upd'].configure(text='更新于 %s · %s前 · 每 %d 分钟 1 次'
+                                            % (datetime.fromtimestamp(last).strftime('%H:%M:%S'),
+                                               fmt_age(age) if age is not None else '—', SCAN_PERIOD_MIN))
+                elif online:
+                    w['upd'].configure(text='%s 在线 · 未打开调控页'
+                                            % datetime.fromtimestamp(last).strftime('%H:%M:%S'))
+                else:
+                    w['upd'].configure(text='上次上报 %s · %s前 · 未检测到新数据'
+                                            % (datetime.fromtimestamp(last).strftime('%m-%d %H:%M'),
+                                               fmt_age(age) if age is not None else '—'))
+            else:
+                w['upd'].configure(text='尚未收到上报 · 可点「开始监控」')
+            w['tasks'].configure(text='任务 %d' % m.get('rows_n', 0))
+            # 单独的暂停预警 / 暂停监控按钮
+            if alert_paused:
+                w['alert_btn'].configure(text='恢复预警', fg='#FFFFFF', bg=AMBER)
+            else:
+                w['alert_btn'].configure(text='暂停预警', fg=MUTED, bg=SURFACE2)
+            if mon_paused:
+                w['mon_btn'].configure(text='恢复监控', fg='#FFFFFF', bg=AMBER)
+            else:
+                w['mon_btn'].configure(text='暂停监控', fg=MUTED, bg=SURFACE2)
+            # 每个账号单独显示：控成本计划 / 放量计划 各多少条
+            pt = m.get('plan_types')
+            if isinstance(pt, dict):
+                w['plan'].configure(text='控成本计划 %d 条 · 放量计划 %d 条'
+                                         % (int(pt.get('cost') or 0), int(pt.get('volume') or 0)))
+            else:
+                w['plan'].configure(text='控成本计划 — · 放量计划 —')
+            # 该浏览器里正在运行的扩展版本（新扩展上报；没有版本号＝还是旧版扩展）
+            ev = str(m.get('ext_ver') or '')
+            exp = ext_expected_version()
+            if ev:
+                if exp and ev != exp:
+                    w['extv'].configure(text='扩展 %s 待更新' % ev, fg=AMBER)
+                else:
+                    w['extv'].configure(text='扩展 %s' % ev, fg=DIM)
+            elif last:
+                w['extv'].configure(text='扩展旧版 · 待更新', fg=AMBER)
+            else:
+                w['extv'].configure(text='', fg=DIM)
+            on, rn = m.get('orange_n', 0), m.get('red_n', 0)
+            if on:
+                w['orange'].configure(text=' 橙 %d ' % on, fg=ORANGE_D, bg=ORANGE_BG)
+            else:
+                w['orange'].configure(text=' 橙 0 ', fg=DIM, bg=SURFACE2)
+            if rn:
+                w['red'].configure(text=' 红 %d ' % rn, fg='#FFFFFF', bg=ACCENT)
+            else:
+                w['red'].configure(text=' 红 0 ', fg=DIM, bg=SURFACE2)
+
+    def toggle_alert_pause(self, key):
+        """单个直播间：暂停 / 恢复预警（继续监控采集，只是该直播间不弹红/橙提醒）。"""
+        with lock:
+            m = store['monitors'].get(key)
+            if not m:
+                return
+            newv = not bool(m.get('alert_paused'))
+            m['alert_paused'] = newv
+            if newv:
+                m['last_alert_key'] = ''
+                m['last_alert_at'] = 0
+            rebuild_aggregates()
+            hits = list(store['hits'])
+            red_pct = store['warn_red']
+            label = mon_display(m)
+        save_snapshot()
+        if newv:
+            log('[%s] 已单独暂停预警：该直播间不再弹红色/橙色提醒（仍继续监控采集）' % label)
+        else:
+            log('[%s] 已恢复预警：该直播间恢复红色/橙色提醒' % label)
+        if not hits:
+            self.close_alert_if_open()
+        elif self.alert_win is not None:
+            try:
+                self.alert_win.update_hits(hits, red_pct)
+            except Exception:
+                pass
+        self.refresh()
+
+    def toggle_mon_pause(self, key):
+        """单个直播间：暂停 / 恢复监控（暂停后该浏览器扩展停止采集上报，也不参与预警）。"""
+        with lock:
+            m = store['monitors'].get(key)
+            if not m:
+                return
+            newv = not bool(m.get('mon_paused'))
+            m['mon_paused'] = newv
+            if newv:
+                m['hits'] = []
+                m['orange'] = []
+                m['hl_key'] = ''
+                m['last_alert_key'] = ''
+                m['last_alert_at'] = 0
+            rebuild_aggregates()
+            hits = list(store['hits'])
+            red_pct = store['warn_red']
+            label = mon_display(m)
+        save_snapshot()
+        try:
+            cmd = enqueue_monitor_pause(key, newv)
+        except Exception as e:
+            log('下发暂停/恢复监控指令失败：%s' % e)
+            cmd = None
+        if newv:
+            log('[%s] 已单独暂停监控：该直播间不再采集上报，也不参与预警' % label)
+            if not hits:
+                self.close_alert_if_open()
+            elif self.alert_win is not None:
+                try:
+                    self.alert_win.update_hits(hits, red_pct)
+                except Exception:
+                    pass
+        else:
+            log('[%s] 已恢复监控：等待该浏览器重新采集上报' % label)
+            try:
+                request_report()
+            except Exception:
+                pass
+        self.refresh()
+
+    # ── 已保存账号：开始监控 / 删除 / 添加与恢复 ─────────────
+    @staticmethod
+    def _open_hints(mon):
+        """把账号对应到 Chrome 个人资料时用的候选名：直播间名、千川户名、已记录的个人资料名。"""
+        hints = []
+        for lv in (mon.get('lives') or []):
+            if isinstance(lv, dict) and lv.get('name'):
+                hints.append(str(lv.get('name')))
+        for x in (mon.get('ident_name'), mon.get('name'), mon.get('profile_name')):
+            if x:
+                hints.append(str(x))
+        return hints
+
+    def start_monitor(self, key):
+        """点击未监控账号卡片的「开始监控」：通知该直播间扩展打开/激活监控页；
+        扩展不在线（浏览器没开）时按该账号自己的 Chrome 个人资料（Profile）自动启动对应浏览器。"""
+        now = time.time()
+        with lock:
+            mon = store['monitors'].get(key)
+            if not mon:
+                return
+            online = mon_is_online(mon, now)
+            opening = (bool(mon.get('open_ts'))
+                       and now - float(mon.get('open_ts') or 0) < 30
+                       and not (online and mon_has_monitor_page(mon)))
+            if opening:
+                return
+            url = monitor_entry_url(mon)
+            label = mon_display(mon)
+            ua = mon.get('ua') or ''
+            bid = str(mon.get('browser_id') or '')
+            pdir = str(mon.get('profile_dir') or '')
+            hints = self._open_hints(mon)
+            mon['open_ts'] = now
+            mon_snap = {'key': key, 'browser_id': mon.get('browser_id') or '',
+                        'aavid': mon.get('aavid') or '', 'name': mon.get('name') or '',
+                        'pages': [dict(p) for p in (mon.get('pages') or [])]}
+        cmd = enqueue_open(mon_snap, url)
+        log('开始监控：%s · 指令 #%d · 目标：%s' % (label, cmd['seq'], url[:90]))
+        if online:
+            log('该账号浏览器在线：已通知扩展打开/激活调控页标签（保持最大化）')
+            threading.Thread(target=self._open_watchdog,
+                             args=(key, url, ua, label, bid, hints, pdir, now), daemon=True).start()
+        else:
+            log('该账号浏览器当前不在线：按该账号自己的浏览器个人资料自动打开监控页…')
+            threading.Thread(target=self._launch_browser_bg,
+                             args=(key, url, ua, label, bid, hints, pdir), daemon=True).start()
+        self.refresh()
+
+    def _open_watchdog(self, key, url, ua, label, browser_id, hints, profile_dir, click_ts=0):
+        """在线分支的保险：扩展若 10 秒内没把监控页打开并上报（扩展被禁用 / 浏览器刚好关掉但
+        还没超过在线判定时间），就按该账号的浏览器个人资料直接启动 / 打开监控页。"""
+        for delay in (4.0, 6.0):
+            time.sleep(delay)
+            now = time.time()
+            with lock:
+                mon = store['monitors'].get(key)
+                if not mon or not mon.get('open_ts'):
+                    return
+                fresh = float(mon.get('last_ts') or 0) >= float(click_ts or 0) - 0.5
+                if mon_is_online(mon, now) and fresh and mon_has_monitor_page(mon):
+                    return
+                still_online = mon_is_online(mon, now)
+            if not still_online:
+                break
+        self._launch_browser_bg(key, url, ua, label, browser_id, hints, profile_dir)
+
+    def _launch_browser_bg(self, key, url, ua, label, browser_id='', hints=None, profile_dir=''):
+        if browser_id:
+            try:
+                if not any(p.get('browser_id') == browser_id for p in scan_extension_browsers()):
+                    log('提示：「%s」的存档来自别的电脑（本机没找到对应的浏览器 / 扩展）—— 已改用本机默认浏览器打开监控页；'
+                        '若不是你要的直播间，可「彻底删除」这个存档，或点顶部「🔍 一键识别」识别本机浏览器' % (label,))
+            except Exception:
+                pass
+        ok, info = open_url_in_browser(url, ua, browser_id, hints, profile_dir)
+        if ok:
+            log('已用对应账号的浏览器个人资料打开监控页（%s）：%s' % (label, info))
+            # 记住解析出的个人资料，下次直接使用；扩展随后加载并轮询到 open 指令会自动激活标签并上报
+            if browser_id:
+                try:
+                    _kind, pdir, pname = resolve_browser_profile(browser_id, ua, hints)
+                except Exception:
+                    pdir, pname = '', ''
+                changed = False
+                if pdir:
+                    with lock:
+                        mon = store['monitors'].get(key)
+                        if mon and (mon.get('profile_dir') != pdir
+                                    or mon.get('profile_name') != pname):
+                            mon['profile_dir'] = pdir
+                            mon['profile_name'] = pname
+                            changed = True
+                    if changed:
+                        save_snapshot()
+        else:
+            log('无法自动启动浏览器（%s）：%s —— 请手动打开该账号对应的 Chrome 个人资料窗口并进入千川调控页'
+                % (label, info))
+            with lock:
+                mon = store['monitors'].get(key)
+                if mon and not mon_is_online(mon):
+                    mon['open_ts'] = 0
+            ui_queue.put(('update', None))
+
+    def _ask_delete_choice(self, label):
+        """删除方式：'soft'=删除（可恢复） / 'hard'=彻底删除（不可恢复） / ''=取消。"""
+        dlg = tk.Toplevel(self)
+        dlg.title('删除直播间存档')
+        dlg.configure(bg=BG)
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        apply_icon(dlg)
+        body = tk.Frame(dlg, bg=BG)
+        body.pack(padx=20, pady=16)
+        tk.Label(body, text='删除直播间存档：%s' % (label or '未命名账号'),
+                 font=(F_UI, 11, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
+        tk.Label(body, justify='left', wraplength=470, font=(F_UI, 9), fg=MUTED, bg=BG,
+                 text='· 删除（可恢复）：不再显示/监控；以后可在「＋ 添加账号」里恢复。\n'
+                      '· 彻底删除（不可恢复）：把这个直播间的存档信息永久删掉，不留恢复记录；\n'
+                      '  适合清理别人电脑带过来的存档 / 不再用的直播间\n'
+                      '  （如果该直播间浏览器还开着，下次扫描上报会重新识别出来）。').pack(anchor='w', pady=(8, 14))
+        row = tk.Frame(body, bg=BG)
+        row.pack(fill='x')
+        res = {'v': ''}
+        def pick(v):
+            res['v'] = v
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+        Btn(row, '删除（可恢复）', lambda: pick('soft'), width=13).pack(side='left')
+        Btn(row, '彻底删除（不可恢复）', lambda: pick('hard'), width=17).pack(side='left', padx=(8, 0))
+        Btn(row, '取消', lambda: pick(''), width=5).pack(side='right')
+        try:
+            dlg.bind('<Escape>', lambda e: pick(''))
+            dlg.grab_set()
+            dlg.wait_window()
+        except Exception:
+            pass
+        return res['v']
+
+    def delete_account(self, key):
+        with lock:
+            mon = store['monitors'].get(key)
+            if not mon:
+                return
+            live = live_label(mon)
+            name = mon.get('name') or ''
+            aavid = str(mon.get('aavid') or '')
+        label = live or name or '未命名账号'
+        choice = self._ask_delete_choice(label)
+        if not choice:
+            return
+        self._remove_account(key, hard=(choice == 'hard'))
+
+    def _remove_account(self, key, hard=False):
+        """hard=False：软删除（进「已删除」可恢复）；hard=True：彻底删除（不留恢复记录）。"""
+        now = time.time()
+        with lock:
+            mon = store['monitors'].pop(key, None)
+            if mon is None:
+                return
+            if hard:
+                aa = str(mon.get('aavid') or '')
+                bb = str(mon.get('browser_id') or '')
+                store['deleted'] = [d for d in (store.get('deleted') or [])
+                                    if not (d.get('monitor_key') == key
+                                            or (aa and str(d.get('aavid') or '') == aa
+                                                and str(d.get('browser_id') or '') == bb))]
+            else:
+                store.setdefault('deleted', []).append({
+                    'id': '%s-%d' % (key, int(now * 1000)),
+                    'monitor_key': key,
+                    'browser_id': mon.get('browser_id') or '',
+                    'acct': mon.get('acct') or '',
+                    'group_title': mon.get('group_title') or '',
+                    'aavid': mon.get('aavid') or '',
+                    'name': mon.get('name') or '',
+                    'ident_name': mon.get('ident_name') or '',
+                    'lives': list(mon.get('lives') or []),
+                    'daily': mon.get('daily') or '',
+                    'mode': mon.get('mode') or '',
+                    'balance': mon.get('balance'),
+                    'monitor_url': mon.get('monitor_url') or '',
+                    'monitor_title': mon.get('monitor_title') or '',
+                    'ua': mon.get('ua') or '',
+                    'profile_dir': mon.get('profile_dir') or '',
+                    'profile_name': mon.get('profile_name') or '',
+                    'added_ts': mon.get('added_ts') or 0,
+                    'last_ts': mon.get('last_ts') or 0,
+                    'ts': now,
+                })
+                store['deleted'] = store['deleted'][-100:]
+            rebuild_aggregates()
+            left_hits = len(store['hits'])
+            bid = mon.get('browser_id') or ''
+            label = live_label(mon) or mon.get('name') or key
+            aavid = str(mon.get('aavid') or '')
+        # 页面上若还留着红色高亮：清掉；红色名单空了则收起提醒窗
+        try:
+            enqueue_clear(bid, key)
+        except Exception:
+            pass
+        save_snapshot()
+        if left_hits == 0:
+            self.close_alert_if_open()
+        if hard:
+            log('已彻底删除直播间存档：%s%s（不可恢复）'
+                % (label, (' · 户ID ' + aavid) if aavid else ''))
+        else:
+            log('已删除账号：%s%s（忽略该账号后续上报；可在「＋ 添加账号」恢复）'
+                % (label, (' · 户ID ' + aavid) if aavid else ''))
+        self.refresh()
+
+    def purge_deleted_record(self, d):
+        """把「已删除」里的一条记录也彻底删掉（不可恢复）。"""
+        with lock:
+            store['deleted'] = [x for x in (store.get('deleted') or []) if x.get('id') != d.get('id')]
+        save_snapshot()
+        log('已彻底删除已删记录：%s' % (d.get('name') or d.get('lives') or d.get('monitor_key') or ''))
+        self.refresh()
+
+    def purge_all_accounts(self):
+        """彻底删除全部直播间存档（含「已删除」记录）——清空别人电脑带过来的存档时用。"""
+        with lock:
+            n = len(store['monitors'])
+            nd = len(store.get('deleted') or [])
+        if n == 0 and nd == 0:
+            log('没有可删除的直播间存档')
+            return
+        if not messagebox.askokcancel(
+                '彻底删除全部存档',
+                '彻底删除全部 %d 个直播间存档（另有 %d 条已删除记录）？\n\n'
+                '会把已保存的直播间全部清空（含「已删除」里的记录），不可恢复。' % (n, nd),
+                parent=self):
+            return
+        with lock:
+            store['monitors'].clear()
+            store['deleted'] = []
+            rebuild_aggregates()
+        save_snapshot()
+        self.close_alert_if_open()
+        log('已彻底删除全部直播间存档（%d 个）' % n)
+        self.refresh()
+
+    def _open_qianchuan_home(self):
+        ok, info = open_url_in_browser(QIANCHUAN_HOME, '')
+        if ok:
+            log('已用浏览器打开千川后台（%s）：登录要添加的账号并进入「投放管理 → 调控」页，扩展上报后自动保存' % info)
+        else:
+            log('无法自动打开浏览器：%s —— 请手动在浏览器打开 %s' % (info, QIANCHUAN_HOME))
+
+    def scan_browsers_identify(self):
+        """🔍 一键识别：扫描本机装了本扩展的浏览器个人资料 → 请它们立刻扫描当前打开的千川网页
+        （同一 Chrome 个人资料内按标签分组区分直播间，一个分组 = 一个直播间）。"""
+        try:
+            found = scan_extension_browsers()
+        except Exception:
+            found = []
+        with lock:
+            known = set(str(m.get('browser_id') or '') for m in store['monitors'].values())
+        if not found:
+            msg = ('没有扫到装了本扩展的 Chrome / Edge 个人资料。\n\n'
+                   '请先在要用的浏览器里加载本扩展（chrome://extensions → 加载已解压的扩展程序 → 选 extension 文件夹），\n'
+                   '并打开千川「投放管理 → 调控」页，再点一次「🔍 一键识别」。')
+            log('🔍 一键识别：' + msg.replace('\n', ' '))
+            try:
+                messagebox.showinfo('一键识别', msg, parent=self)
+            except Exception:
+                pass
+            return
+        parts = []
+        for p in found:
+            tag = '已识别' if str(p.get('browser_id') or '') in known else '新发现'
+            parts.append('%s 个人资料「%s」(%s) · %s' % (
+                p.get('browser'), p.get('profile_name') or p.get('profile_dir'), p.get('profile_dir'), tag))
+        log('🔍 一键识别：扫到 %d 个装了本扩展的浏览器个人资料：%s' % (len(found), '；'.join(parts)))
+        log('🔍 一键识别：已请这些浏览器立刻扫描当前打开的千川网页（一个个人资料 / 一个标签分组 = 一个直播间）…')
+        try:
+            request_report()
+        except Exception:
+            pass
+        self.after(5000, self._scan_followup)
+
+    def _scan_followup(self):
+        now = time.time()
+        with lock:
+            mons = list(store['monitors'].values())
+        on = sum(1 for m in mons if mon_is_online(m, now))
+        log('🔍 一键识别完成：共 %d 个直播间，其中 %d 个在线。'
+            '（浏览器没打开的个人资料，要打开它并进入千川后台，才能扫到直播间的网页）'
+            % (len(mons), on))
+        self.refresh()
+
+    def open_add_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title('添加 / 恢复账号')
+        dlg.configure(bg=BG)
+        dlg.geometry('620x470')
+        dlg.minsize(560, 400)
+        dlg.transient(self)
+        apply_icon(dlg)
+        wrap = tk.Frame(dlg, bg=BG)
+        wrap.pack(fill='both', expand=True, padx=18, pady=16)
+        tk.Label(wrap, text='添加新账号', font=(F_UI, 12, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
+        tk.Label(wrap, justify='left', wraplength=560, font=(F_UI, 9), fg=MUTED, bg=BG,
+                 text='在浏览器打开千川后台（登录要添加的账号）→ 进入「投放管理 → 调控」列表页 → '
+                      '扩展上报后软件会自动识别并保存该账号。\n'
+                      '· 多个 Chrome 个人资料（多开 Profile，各装一次本扩展）：每个个人资料各自识别成一张卡片；\n'
+                      '· 同一个个人资料里新建多个标签分组、各登录一个千川账号：每个分组也各自识别成一张卡片。'
+                 ).pack(anchor='w', pady=(6, 8))
+        brow = tk.Frame(wrap, bg=BG)
+        brow.pack(fill='x')
+        Btn(brow, '用浏览器打开千川后台', self._open_qianchuan_home, width=16).pack(side='left')
+        tk.Label(brow, text='（直接在浏览器打开也行）', font=(F_UI, 9), fg=DIM, bg=BG).pack(side='left', padx=(10, 0))
+        brow2 = tk.Frame(wrap, bg=BG)
+        brow2.pack(fill='x', pady=(8, 0))
+        Btn(brow2, '🔍 一键识别已装扩展的浏览器', self.scan_browsers_identify).pack(side='left')
+        tk.Label(brow2, text='（扫描本机装了本扩展的浏览器个人资料 + 它们已打开的千川网页）',
+                 font=(F_UI, 8), fg=DIM, bg=BG).pack(side='left', padx=(8, 0))
+        hairline(wrap, LINE).pack(fill='x', pady=14)
+        tk.Label(wrap, text='已删除的账号（可恢复）', font=(F_UI, 12, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
+        list_box = tk.Frame(wrap, bg=BG)
+        list_box.pack(fill='both', expand=True, pady=(8, 0))
+
+        def render_deleted():
+            for w in list_box.winfo_children():
+                w.destroy()
+            with lock:
+                dels = [dict(d) for d in (store.get('deleted') or [])]
+            if not dels:
+                tk.Label(list_box, text='没有已删除的账号', font=(F_UI, 9), fg=DIM, bg=BG).pack(anchor='w')
+                return
+            for d in reversed(dels):
+                row = tk.Frame(list_box, bg=SURFACE)
+                row.pack(fill='x', pady=3)
+                inner = tk.Frame(row, bg=SURFACE)
+                inner.pack(fill='x', padx=12, pady=8)
+                txt = d.get('name') or d.get('lives') or d.get('monitor_key') or '未命名账号'
+                if isinstance(txt, list):
+                    txt = '、'.join(str(x.get('name') or '') for x in txt if isinstance(x, dict))
+                aav = str(d.get('aavid') or '')
+                sub = ('户ID ' + aav) if aav else str(d.get('browser_id') or '')
+                try:
+                    sub += ' · 删除于 ' + datetime.fromtimestamp(float(d.get('ts') or 0)).strftime('%m-%d %H:%M')
+                except Exception:
+                    pass
+                tk.Label(inner, text=str(txt)[:24], font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(side='left')
+                tk.Label(inner, text=sub, font=(F_UI, 8), fg=MUTED, bg=SURFACE).pack(side='left', padx=(10, 0))
+                Btn(inner, '彻底删除', self._purge_deleted_and_refresh(d, render_deleted), width=6).pack(side='right', padx=(0, 6))
+                Btn(inner, '恢复', self._restore_and_refresh(d, render_deleted), width=4).pack(side='right')
+        render_deleted()
+        dlg.render_deleted = render_deleted
+        brow3 = tk.Frame(wrap, bg=BG)
+        brow3.pack(fill='x', pady=(10, 0))
+        Btn(brow3, '⚠ 彻底删除全部存档', self.purge_all_accounts).pack(side='left')
+        tk.Label(brow3, text='（清空本机保存的全部直播间存档，不可恢复；换电脑/发给同事后清理用）',
+                 font=(F_UI, 8), fg=DIM, bg=BG).pack(side='left', padx=(8, 0))
+
+    def _restore_and_refresh(self, d, render_deleted):
+        def go():
+            self.restore_account(d)
+            try:
+                render_deleted()
+            except Exception:
+                pass
+        return go
+
+    def _purge_deleted_and_refresh(self, d, render_deleted):
+        def go():
+            self.purge_deleted_record(d)
+            try:
+                render_deleted()
+            except Exception:
+                pass
+        return go
+
+    def restore_account(self, d):
+        key = str(d.get('monitor_key') or '')
+        bid = str(d.get('browser_id') or '')
+        if not key:
+            key = ('b:' + bid) if bid else ('b:restore-%d' % int(time.time() * 1000))
+        now = time.time()
+        with lock:
+            store['deleted'] = [x for x in (store.get('deleted') or []) if x.get('id') != d.get('id')]
+            m = store['monitors'].get(key)
+            if m is None:
+                m = new_monitor(key, float(d.get('last_ts') or 0))
+                store['monitors'][key] = m
+            for fld in ('browser_id', 'acct', 'group_title', 'aavid', 'name', 'daily', 'mode',
+                        'monitor_url', 'monitor_title', 'ua',
+                        'profile_dir', 'profile_name', 'ident_name'):
+                m[fld] = str(d.get(fld) or '')
+            m['balance'] = d.get('balance')
+            lvs = d.get('lives')
+            m['lives'] = [lv for lv in lvs if isinstance(lv, dict) and lv.get('name')] if isinstance(lvs, list) else []
+            if not m.get('ident_name') and m['lives']:
+                m['ident_name'] = m['lives'][0].get('name') or ''
+            m['added_ts'] = float(d.get('added_ts') or d.get('last_ts') or now)
+            m['last_ts'] = float(d.get('last_ts') or 0)
+            m['open_ts'] = 0
+            rebuild_aggregates()
+        save_snapshot()
+        log('已恢复账号：%s（未打开的话点卡片上的「开始监控」自动打开调控页）'
+            % (d.get('name') or d.get('lives') or key))
+        try:
+            request_report()
+        except Exception:
+            pass
+        self.refresh()
+
+    def refresh(self):
+        now = time.time()
+        with lock:
+            pruned = prune_stale_runtime(now)
+            if pruned:
+                rebuild_aggregates()
+            rows, hits, orange = list(store['rows']), list(store['hits']), list(store['orange'])
+            plans = list(store['plans'])
+            orange_pct, red_pct = store['warn_orange'], store['warn_red']
+            last, paused = store['last_ts'], store['paused']
+            ndel = len(store.get('deleted') or [])
+            mons = []
+            fresh_n = 0
+            for key, m in store['monitors'].items():
+                mpaused = bool(m.get('mon_paused'))
+                fresh = mon_is_online(m, now)
+                if fresh:
+                    fresh_n += 1
+                online = False if mpaused else fresh
+                has_mon = mon_has_monitor_page(m)
+                op_ts = float(m.get('open_ts') or 0)
+                opening = bool(op_ts and now - op_ts < 30 and not (online and has_mon)) and not mpaused
+                mons.append({
+                    'key': key,
+                    'live': live_label(m),
+                    'lives': list(m.get('lives') or []),
+                    'name': m.get('name') or '',
+                    'aavid': m.get('aavid') or '',
+                    'acct': m.get('acct') or '',
+                    'group_title': m.get('group_title') or '',
+                    'balance': m.get('balance'),
+                    'daily': m.get('daily') or '',
+                    'mode': m.get('mode') or '',
+                    'rows_n': 0 if mpaused else len(m.get('rows') or []),
+                    'orange_n': 0 if mpaused else len(m.get('orange') or []),
+                    'red_n': 0 if mpaused else len(m.get('hits') or []),
+                    'last_ts': m.get('last_ts') or 0,
+                    'online': online,
+                    'refreshing': (not mpaused) and mon_is_refreshing(m, now),
+                    'has_monitor_page': has_mon,
+                    'opening': opening,
+                    'monitor_url': m.get('monitor_url') or '',
+                    'alert_paused': bool(m.get('alert_paused')),
+                    'mon_paused': mpaused,
+                    'plan_types': (dict(m.get('plan_types')) if (m.get('plan_types') is not None and m.get('last_ts')) else None),
+                    'ext_ver': m.get('ext_ver') or '',
+                    'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                })
+        mons.sort(key=lambda x: (x['live'] or x['name'] or x['key']))
+        if pruned:
+            # 离线账号的旧红色命中被清掉后：提醒窗同步/收起
+            if not hits:
+                self.close_alert_if_open()
+            elif self.alert_win is not None:
+                try:
+                    self.alert_win.update_hits(hits, red_pct)
+                except Exception:
+                    write_crash_log('prune alert://n' + traceback.format_exc())
+        try:
+            self.acc_hint.configure(
+                text=('已保存 %d 个账号%s · 未打开的点「开始监控」即可'
+                      % (len(mons), ('（已删 %d 个，可在「＋ 添加账号」恢复）' % ndel) if ndel else '')))
+        except Exception:
+            pass
+
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        self.tree_rows = {}
+        near_scored = []
+        for _r in rows:
+            _ok, _d = near_orange(_r, orange_pct, red_pct)
+            if _ok:
+                near_scored.append((_d, -(_r.get('pct') or 0), _r))
+        near_scored.sort(key=lambda x: (x[0], x[1]))
+        near = [r for _d, _p, r in near_scored[:5]]
+        for r in hits + orange + near:
+            pct = r.get('pct')
+            lvl = r.get('level') or ''
+            row = dict(r)
+            row['level'] = lvl
+            room = r.get('live') or r.get('account') or '—'
+            tag = row.get('rule_tag') or ''
+            if not lvl:
+                tag = ('接近 · ' + (row.get('rule_near_tag') or tag)) if tag else tag
+            rv = row.get('roi')
+            try:
+                roi_txt = ('%.2f' % float(rv)) if rv is not None else '—'
+            except (TypeError, ValueError):
+                roi_txt = '—'
+            iid = self.tree.insert('', 'end',
+                                   values=(room, (ptype_prefix(row) + str(row['name'] or row['id'])),
+                                           '%.2f' % row['budget'],
+                                           '%.2f' % row['cost'],
+                                           ('%.1f%%' % pct) if pct is not None else '—',
+                                           roi_txt,
+                                           '%.2f' % row['balance'], tag or '—'),
+                                   tags=(lvl or 'near',))
+            self.tree_rows[iid] = row
+        if not rows:
+            self.list_hint.configure(text='未读到调控任务 · 请在每个浏览器保留一个「投放管理 → 调控」列表页标签（详情页不采集）',
+                                     fg=ACCENT_D)
+        elif hits or orange:
+            self.list_hint.configure(
+                text='橙色 %d 条（仅软件内提示） · 红色 %d 条（全屏提醒） · 双击行可跳转'
+                     % (len(orange), len(hits)),
+                fg=(ACCENT_D if hits else ORANGE_D))
+        elif near:
+            self.list_hint.configure(text='暂无预警 · 以上任务已接近橙色预警线（规则见最后一列）', fg=DIM)
+        else:
+            self.list_hint.configure(text='全部直播间任务均未达到橙色预警线，预算充足', fg=DIM)
+
+        online = fresh_n
+        self.stat_hints['orange'].configure(text='橙色预警  ·  预算 / ROI')
+        self.stat_hints['red'].configure(text='红色预警  ·  预算 / ROI')
+        self.stat_labels['rooms'].configure(
+            text=('%d/%d' % (online, len(mons))) if mons else '0',
+            fg=(GREEN if mons and online == len(mons) else (AMBER if online else ACCENT)))
+        self.stat_labels['plans'].configure(text=str(len(plans)))
+        self.stat_labels['rows'].configure(text=str(len(rows)))
+        self.stat_labels['orange'].configure(text=str(len(orange)))
+        self.stat_labels['red'].configure(text=str(len(hits)))
+
+        age = now - last if last else None
+        self.clock.configure(text='每 %d 分钟 1 次' % SCAN_PERIOD_MIN)
+        if paused:
+            self._header_single(DIM, '预警已暂停', MUTED)
+        elif not mons:
+            if age is None:
+                self._header_single(AMBER, '扩展未连接 · 点此安装', ACCENT_D)
+            else:
+                self._header_single(ACCENT, '已无在线直播间', ACCENT_D)
+        elif online == 0:
+            self._header_single(ACCENT, '直播间全部掉线 · %s未上报' % fmt_age(age or 0), ACCENT_D)
+        elif online == len(mons):
+            self._header_single(GREEN, ('监控中 · %d 个直播间' % len(mons)) if len(mons) > 1 else '监控中', TEXT)
+            self.clock.configure(text='%s · %d秒前'
+                                       % (datetime.fromtimestamp(last).strftime('%H:%M:%S'), int(age or 0)))
+        else:
+            # 有在线也有掉线：绿点 ● 在线数 + 红点 ● 掉线数分开显示
+            self._header_split(online, len(mons) - online)
+            self.clock.configure(text='%s · %d秒前'
+                                       % (datetime.fromtimestamp(last).strftime('%H:%M:%S'), int(age or 0)))
+
+        self._render_monitors(mons, now)
+
+
+    def pop_alert(self, hits):
+        if self.alert_win is not None:
+            try:
+                self.alert_win.close()          # 用最新的红色命中清单重建预警窗
+            except Exception:
+                self.alert_win = None
+        self.alert_win = AlertWindow(self, hits, store['warn_red'])
+
+    def close_alert_if_open(self):
+        if self.alert_win is not None:
+            self.alert_win.close()
+
+    def drain(self):
+        try:
+            while True:
+                kind, data = ui_queue.get_nowait()
+                if kind == 'log':
+                    self.log_win.append(data)
+                elif kind == 'update':
+                    self.refresh()
+                elif kind == 'alert':
+                    self.pop_alert(data)
+                elif kind == 'sync_alert':
+                    # 红色名单减少（有人加了预算）：原地刷新提醒条，不重建整窗外圈
+                    if self.alert_win is not None:
+                        try:
+                            self.alert_win.update_hits(data, store['warn_red'])
+                        except Exception:
+                            write_crash_log('sync_alert:\n' + traceback.format_exc())
+                elif kind == 'close_alert':
+                    self.close_alert_if_open()
+                elif kind == 'demo':
+                    self.test_alert()
+                elif kind == 'auto_update_ext':
+                    self.auto_update_extensions()
+        except queue.Empty:
+            pass
+        self.after(200, self.drain)
+
+    def tick(self):
+        self.refresh()
+        self.after(5000, self.tick)
+
+    def quit_app(self):
+        self.destroy()
+
+
+if __name__ == '__main__':
+    if _already_running():
+        bring_window_by_title('千川调控预算监控')
+        print('监控软件已在运行，已为你切到已打开的窗口。')
+        time.sleep(0.8)
+        sys.exit(0)
+    try:
+        App().mainloop()
+    except Exception:
+        tb = traceback.format_exc()
+        try:
+            traceback.print_exc()
+        except Exception:
+            pass
+        write_crash_log(tb)
+        if getattr(sys, 'frozen', False):
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    None, '软件遇到错误，已记录到 monitor_error.log：\n\n' + tb[-700:],
+                    '千川调控预算监控', 0x10)
+            except Exception:
+                pass
+        else:
+            try:
+                input('发生错误，按回车退出…')
+            except Exception:
+                pass

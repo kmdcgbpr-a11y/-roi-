@@ -1,0 +1,12 @@
+# 本机个人数据（不要提交）
+last_state.json
+last_state.json.tmp
+monitor_error.log
+*.log
+
+# 构建产物
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
