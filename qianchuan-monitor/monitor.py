@@ -16,9 +16,11 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
+import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -108,6 +110,7 @@ store = {
     'roi_rules': [],
     'dedup_min': DEFAULT_DEDUP_MIN,
     'paused': False,
+    'auto_check_update': True,   # 每次启动自动检测 GitHub 是否有新版本
     'commands': [],
     'cmd_seq': 0,
     'last_focus': '',
@@ -140,6 +143,213 @@ def ext_expected_version():
     except Exception:
         pass
     return EXPECTED_EXT_VER
+
+
+# ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
+APP_VERSION = '1.10.5'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.10.5）
+GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
+GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
+GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
+GITHUB_LATEST_PAGE = 'https://github.com/%s/releases/latest' % GITHUB_REPO
+UPDATE_FETCH_TIMEOUT = 8   # 检测更新时网络超时（秒）
+
+# 版本检测结果（后台线程写，界面读；读写都在 lock 里）
+update_info = {
+    'checking': False,     # 是否正在检测
+    'checked_at': 0.0,     # 最近一次检测完成时间
+    'ok': None,            # None=未检测 / True=成功 / False=失败
+    'error': '',
+    'tag': '',             # 最新 Release 的 tag，如 v1.10.5
+    'ver': None,           # tag 解析出的版本元组 (1, 10, 5)
+    'name': '',            # Release 标题
+    'html_url': '',        # Release 页面地址
+    'body': '',            # Release 更新说明
+    'published_at': '',
+    'assets': [],          # [{'name', 'size', 'url'}]
+    'zip_url': '',         # 发布包 zip 的下载地址
+    'source': '',          # 'api'（GitHub API）/ 'page'（发布页跳转）
+}
+
+
+def parse_version(s):
+    """从 'v1.10.5' 这样的标签里取出版本元组 (1, 10, 5)；识别不了返回 None。"""
+    m = re.search(r'(\d+)\.(\d+)\.(\d+)', str(s or ''))
+    if not m:
+        return None
+    try:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _short_err(e):
+    s = str(e).strip() or e.__class__.__name__
+    return s if len(s) <= 120 else s[:120] + '…'
+
+
+def _pick_update_zip(assets):
+    """从 Release 附件里挑出 Windows 发布包 zip 的下载地址；没有返回 ''。"""
+    cands = []
+    for a in (assets or []):
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get('name') or '')
+        url = str(a.get('url') or a.get('browser_download_url') or '')
+        if url and name.lower().endswith('.zip'):
+            cands.append((0 if 'monitor' in name.lower() else 1, name, url))
+    if not cands:
+        return ''
+    cands.sort()
+    return cands[0][2]
+
+
+def _assets_from_release_html(html, seg, tag):
+    """从发布页 HTML 里提取附件链接（相对路径补全成 github.com 绝对地址）；seg 是 URL 里的 tag 片段。"""
+    assets, seen = [], set()
+    pat = r'href="([^"]*/releases/download/' + re.escape(seg or tag) + r'/([^"]+))"'
+    for mm in re.finditer(pat, html or ''):
+        href, tail = mm.group(1), mm.group(2)
+        name = unquote(tail.split('?')[0].split('#')[0]).strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if href.startswith('http'):
+            url = href
+        elif href.startswith('/'):
+            url = 'https://github.com' + href
+        else:
+            url = 'https://github.com/' + href
+        assets.append({'name': name, 'size': 0, 'url': url})
+    return assets
+
+
+def fetch_latest_release(timeout=UPDATE_FETCH_TIMEOUT):
+    """查询 GitHub 仓库的最新 Release（只在后台线程调用；只用标准库，自动走系统代理）。
+    先走 GitHub API；被限流 / 连不上时退回 releases/latest 页面（跟随 302 拿 tag）。
+    成功返回 {'ok': True, tag, ver, name, html_url, body, published_at, assets, zip_url, source}；
+    失败返回 {'ok': False, 'error': '原因'}。"""
+    ua = 'QianchuanMonitor/%s (Windows; update check)' % APP_VERSION
+    errs = []
+    # 1) GitHub API：信息最全（版本号 / 说明 / 附件下载地址）
+    try:
+        req = urllib.request.Request(GITHUB_LATEST_API, headers={
+            'User-Agent': ua, 'Accept': 'application/vnd.github+json'})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode('utf-8', 'ignore'))
+        tag = str(data.get('tag_name') or '').strip()
+        ver = parse_version(tag)
+        if tag and ver:
+            assets = []
+            for a in (data.get('assets') or []):
+                if isinstance(a, dict) and a.get('browser_download_url'):
+                    try:
+                        sz = int(a.get('size') or 0)
+                    except (TypeError, ValueError):
+                        sz = 0
+                    assets.append({'name': str(a.get('name') or ''), 'size': sz,
+                                   'url': str(a.get('browser_download_url'))})
+            return {'ok': True, 'tag': tag, 'ver': ver,
+                    'name': str(data.get('name') or tag),
+                    'html_url': str(data.get('html_url') or GITHUB_RELEASES_URL),
+                    'body': str(data.get('body') or ''),
+                    'published_at': str(data.get('published_at') or ''),
+                    'assets': assets, 'zip_url': _pick_update_zip(assets), 'source': 'api'}
+        errs.append('API 返回里没有版本号')
+    except Exception as e:
+        errs.append('API %s' % _short_err(e))
+    # 2) 退回发布页：.../releases/latest 会 302 到 .../releases/tag/<tag>
+    try:
+        req = urllib.request.Request(GITHUB_LATEST_PAGE, headers={'User-Agent': ua})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final = resp.geturl() or ''
+            html = resp.read().decode('utf-8', 'ignore')
+        m = re.search(r'/releases/tag/([^/?#]+)', final)
+        seg = m.group(1) if m else ''
+        tag = unquote(seg) if seg else ''
+        ver = parse_version(tag)
+        if tag and ver:
+            assets = _assets_from_release_html(html, seg, tag)
+            if not assets:
+                # 新版 GitHub 发布页的附件列表是异步片段：单独取一次 expanded_assets（失败也不影响版本判断）
+                try:
+                    eu = 'https://github.com/%s/releases/expanded_assets/%s' % (GITHUB_REPO, seg)
+                    req2 = urllib.request.Request(eu, headers={'User-Agent': ua})
+                    with urllib.request.urlopen(req2, timeout=timeout) as r2:
+                        assets = _assets_from_release_html(
+                            r2.read().decode('utf-8', 'ignore'), seg, tag)
+                except Exception:
+                    assets = []
+            return {'ok': True, 'tag': tag, 'ver': ver, 'name': tag,
+                    'html_url': final or GITHUB_RELEASES_URL, 'body': '',
+                    'published_at': '', 'assets': assets,
+                    'zip_url': _pick_update_zip(assets), 'source': 'page'}
+        errs.append('发布页里没有版本号')
+    except Exception as e:
+        errs.append('发布页 %s' % _short_err(e))
+    return {'ok': False, 'error': '；'.join(errs) or '网络不可用'}
+
+
+def start_update_check(manual=False):
+    """后台线程检测 GitHub 是否有新版本；完成后把 ('update_checked', {'manual': manual}) 放进 ui_queue。
+    已经在检测中时返回 False（不重复起线程）。"""
+    with lock:
+        if update_info.get('checking'):
+            return False
+        update_info['checking'] = True
+
+    def _worker():
+        try:
+            res = fetch_latest_release()
+        except Exception:
+            res = {'ok': False, 'error': '检测异常'}
+            write_crash_log('update check:\n' + traceback.format_exc())
+        with lock:
+            update_info['checking'] = False
+            update_info['checked_at'] = time.time()
+            if res.get('ok'):
+                update_info['ok'] = True
+                update_info['error'] = ''
+                for k in ('tag', 'ver', 'name', 'html_url', 'body', 'published_at',
+                          'assets', 'zip_url', 'source'):
+                    update_info[k] = res.get(k)
+            else:
+                update_info['ok'] = False
+                update_info['error'] = str(res.get('error') or '网络错误')
+        try:
+            ui_queue.put(('update_checked', {'manual': bool(manual)}))
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True, name='qc-update-check').start()
+    return True
+
+
+def get_update_info():
+    """update_info 的快照（拷一份，避免界面读的时候后台线程正在改）。"""
+    with lock:
+        d = dict(update_info)
+        d['assets'] = [dict(a) for a in (d.get('assets') or []) if isinstance(a, dict)]
+    return d
+
+
+def update_state():
+    """当前版本检测状态：(state, 文案)。state ∈ idle / checking / error / latest / newer。"""
+    with lock:
+        info = dict(update_info)
+    cur = parse_version(APP_VERSION) or (0, 0, 0)
+    cur_txt = 'v' + APP_VERSION
+    if info.get('checking'):
+        return 'checking', '正在检测 GitHub 最新版本…'
+    if not info.get('checked_at'):
+        return 'idle', '尚未检测'
+    if not info.get('ok'):
+        return 'error', '检测失败：%s' % (info.get('error') or '网络错误')
+    tag = info.get('tag') or ''
+    ver = info.get('ver') or parse_version(tag)
+    if ver and ver > cur:
+        return 'newer', '发现新版本 %s（当前 %s）' % (tag or ('v%d.%d.%d' % ver), cur_txt)
+    extra = ('，GitHub 最新 %s' % tag) if (tag and tag != cur_txt) else ''
+    return 'latest', '已是最新版本（当前 %s%s）' % (cur_txt, extra)
 
 
 def apply_icon(win):
@@ -377,6 +587,8 @@ def load_snapshot():
                     store['dedup_min'] = dd
             except (TypeError, ValueError):
                 pass
+            if 'auto_check_update' in cfg:
+                store['auto_check_update'] = bool(cfg.get('auto_check_update'))
             # 调控支付ROI 预警规则（独立于预算档位规则）
             store['roi_rules'] = sanitize_roi_rules(cfg.get('roi_rules'))
             if not store['roi_rules'] and cfg.get('roi_warn_enabled'):
@@ -457,6 +669,7 @@ def save_snapshot():
                     'config': {'warn_orange': store['warn_orange'],
                                'warn_red': store['warn_red'],
                                'dedup_min': store['dedup_min'],
+                               'auto_check_update': bool(store.get('auto_check_update', True)),
                                'rules_version': 2,
                                'rules': [dict(r) for r in (store.get('rules') or [])],
                                'roi_rules': [dict(r) for r in (store.get('roi_rules') or [])]}}
@@ -1823,7 +2036,7 @@ def rules_brief(orange_pct=None, red_pct=None, rules=None):
     parts = [rule_line_short(rl) for rl in (rs or []) if isinstance(rl, dict)]
     if not parts:
         out = ('未配置预警规则：当前不会发送任何预警'
-               '（点「＋ 新建规则」添加，或在「规则管理」恢复默认规则）')
+               '（在「⚙ 设置 → 预算预警规则」里点「＋ 新建规则」添加，或恢复默认规则）')
     else:
         max_w, max_lines = 100, 2
         lines, cur = [], ''
@@ -2703,6 +2916,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif urlparse(self.path).path == '/state':
+            _ust, _umsg = update_state()
             with lock:
                 data = {
                     'rows': list(store['rows']),
@@ -2749,6 +2963,9 @@ class Handler(BaseHTTPRequestHandler):
                                 for d in (store.get('deleted') or [])],
                     'tab_count': store['tab_count'],
                     'last_ts': store['last_ts'],
+                    'app_version': APP_VERSION,
+                    'update_state': _ust,
+                    'update_msg': _umsg,
                     'warn_orange': store['warn_orange'],
                     'warn_red': store['warn_red'],
                     'rules': rule_payload(),
@@ -3824,87 +4041,49 @@ class RoiRuleEditWindow(tk.Toplevel):
         self.destroy()
 
 
-class RoiRuleManagerWindow(tk.Toplevel):
-    """调控支付ROI 预警规则管理：查看 / 新建 / 编辑 / 删除 / 启停。"""
+def _scroll_area(parent, bg=SURFACE):
+    """带竖向滚动条的 Canvas 区域：返回 (wrap, inner)，把子控件放进 inner 即可。"""
+    wrap = tk.Frame(parent, bg=bg, highlightbackground=LINE, highlightthickness=1)
+    cv = tk.Canvas(wrap, bg=bg, highlightthickness=0, bd=0)
+    sb = ttk.Scrollbar(wrap, orient='vertical', command=cv.yview,
+                       style='Q.Vertical.TScrollbar')
+    inner = tk.Frame(cv, bg=bg)
+    iid = cv.create_window((0, 0), window=inner, anchor='nw')
+    cv.configure(yscrollcommand=sb.set)
+    sb.pack(side='right', fill='y')
+    cv.pack(side='left', fill='both', expand=True)
+    inner.bind('<Configure>', lambda e: cv.configure(scrollregion=cv.bbox('all')))
+    cv.bind('<Configure>', lambda e: cv.itemconfig(iid, width=e.width))
+    cv.bind('<MouseWheel>', lambda e: cv.yview_scroll(int(-e.delta / 120), 'units'))
+    return wrap, inner
 
-    def __init__(self, parent, app):
+
+class SettingsWindow(tk.Toplevel):
+    """设置窗口：把全部规则设置归类成 4 页 —— 预算预警规则 / 调控支付ROI规则 / 通用设置 / 版本与更新。"""
+
+    PAGES = (
+        ('budget', '预算预警规则', '预算范围 · 占比 / 余额'),
+        ('roi', '调控支付ROI规则', '消耗前提 · 阈值 / 降幅'),
+        ('general', '通用设置', '提醒间隔 · 暂停 · 预览'),
+        ('update', '版本与更新', '检测 GitHub 新版本'),
+    )
+
+    def __init__(self, parent, app, page='budget'):
         super().__init__(parent)
         self.app = app
-        self.title('调控支付ROI 预警规则')
-        apply_icon(self)
-        self.configure(bg=BG)
-        self.geometry('720x520')
-        self.minsize(640, 420)
-        self.transient(parent)
-        wrap = tk.Frame(self, bg=BG)
-        wrap.pack(fill='both', expand=True, padx=16, pady=14)
-        head = tk.Frame(wrap, bg=BG)
-        head.pack(fill='x')
-        tk.Label(head, text='调控支付ROI 预警规则（独立于预算档位规则）',
-                 font=(F_UI, 13, 'bold'), fg=TEXT, bg=BG).pack(side='left')
-        _mini_btn(head, '＋ 新建 ROI 规则', self.add_rule, primary=True).pack(side='right')
-        tk.Label(wrap, justify='left', wraplength=660, font=(F_UI, 9), fg=MUTED, bg=BG,
-                 text='每条规则可设：消耗前提（调控消耗 > X 才判）、预警条件（调控支付ROI 低于阈值 / 比上一轮下降 ≥ X%）、橙/红阈值。\n'
-                      '命中后和预算预警同一套提醒（橙色＝软件内；红色＝全屏红框＋顶部提醒条）；两边互不影响。'
-                 ).pack(anchor='w', pady=(6, 8))
-        self.list_box = tk.Frame(wrap, bg=BG)
-        self.list_box.pack(fill='both', expand=True)
-        self.render()
-
-    def render(self):
-        for w in self.list_box.winfo_children():
-            w.destroy()
-        with lock:
-            rules = [dict(x) for x in (store.get('roi_rules') or []) if isinstance(x, dict)]
-        if not rules:
-            tk.Label(self.list_box,
-                     text='还没有 ROI 规则 —— 点右上角「＋ 新建 ROI 规则」添加'
-                          '（例如：消耗 >20 且 ROI ≤4 橙 / ≤3 红；或 ROI 比上一轮下降 ≥10% 橙 / ≥20% 红）。',
-                     font=(F_UI, 9), fg=DIM, bg=BG).pack(anchor='w')
-            return
-        for rr in rules:
-            row = tk.Frame(self.list_box, bg=SURFACE)
-            row.pack(fill='x', pady=3)
-            inner = tk.Frame(row, bg=SURFACE)
-            inner.pack(fill='x', padx=12, pady=8)
-            en = bool(rr.get('enabled', True))
-            tk.Label(inner, text=('● ' if en else '○ ') + roi_rule_desc(rr),
-                     font=(F_UI, 10, 'bold' if en else 'normal'),
-                     fg=(TEXT if en else DIM), bg=SURFACE).pack(side='left')
-            _mini_btn(inner, '删除', lambda r=rr: self.on_delete(r)).pack(side='right', padx=(6, 0))
-            _mini_btn(inner, '编辑', lambda r=rr: self.on_edit(r)).pack(side='right', padx=(6, 0))
-            _mini_btn(inner, ('停用' if en else '启用'), lambda r=rr: self.on_toggle(r)).pack(side='right', padx=(6, 0))
-
-    def add_rule(self):
-        RoiRuleEditWindow(self, self.app, None)
-
-    def on_edit(self, rr):
-        RoiRuleEditWindow(self, self.app, rr)
-
-    def on_delete(self, rr):
-        if messagebox.askokcancel('删除 ROI 规则', '删除这条 ROI 规则？\n%s' % roi_rule_desc(rr), parent=self):
-            self.app.delete_roi_rule(rr.get('id'))
-
-    def on_toggle(self, rr):
-        self.app.toggle_roi_rule(rr.get('id'))
-
-
-class RuleManagerWindow(tk.Toplevel):
-    """规则管理：查看 / 新建 / 编辑 / 删除全部预算档位规则。"""
-
-    def __init__(self, parent, app):
-        super().__init__(parent)
-        self.app = app
-        self.title('预警规则管理')
+        self.title('设置')
         apply_icon(self)
         self.configure(bg=BG)
         self.transient(parent)
-        self.minsize(660, 440)
+        self.minsize(880, 600)
+        self._pages = {}
+        self._nav = {}
+        self._cur = None
         self._build()
-        self.refresh_rules()
+        self.show_page(page)
         self.update_idletasks()
-        w = max(860, min(self.winfo_reqwidth(), 980))
-        h = max(640, min(self.winfo_reqheight(), 720))
+        w = max(960, min(self.winfo_reqwidth(), 1080))
+        h = max(760, min(self.winfo_reqheight(), 820))
         _center_popup(self, parent, w, h)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.bind('<Escape>', lambda e: self.close())
@@ -3912,37 +4091,113 @@ class RuleManagerWindow(tk.Toplevel):
     def _build(self):
         head = tk.Frame(self, bg=BG)
         head.pack(fill='x', padx=22, pady=(18, 12))
-        htxt = tk.Frame(head, bg=BG)
-        htxt.pack(side='left')
-        tk.Label(htxt, text='预警规则管理', font=(F_UI, 15, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
-        tk.Label(htxt, text='按预算范围匹配；多条命中取更窄范围；默认规则可编辑 / 删除',
-                 font=(F_UI, 9), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 0))
+        tk.Label(head, text='设置', font=(F_UI, 16, 'bold'), fg=TEXT, bg=BG).pack(side='left')
+        tk.Label(head, text='预警规则 · 通用选项 · 版本更新 全部归类在这里',
+                 font=(F_UI, 9), fg=MUTED, bg=BG).pack(side='left', padx=(12, 0), pady=(6, 0))
+        Btn(head, '完成', self.close, width=5).pack(side='right')
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill='both', expand=True, padx=22, pady=(0, 18))
+
+        nav = tk.Frame(body, bg=BG, width=200)
+        nav.pack(side='left', fill='y')
+        nav.pack_propagate(False)
+        for key, title, sub in self.PAGES:
+            box = tk.Frame(nav, bg=BG, cursor='hand2')
+            box.pack(fill='x', pady=(0, 6))
+            bar = tk.Frame(box, bg=BG, width=3)
+            bar.pack(side='left', fill='y')
+            inner = tk.Frame(box, bg=BG)
+            inner.pack(side='left', fill='x', expand=True, padx=(10, 0), pady=6)
+            t1 = tk.Label(inner, text=title, font=(F_UI, 10, 'bold'), fg=MUTED, bg=BG, anchor='w')
+            t1.pack(anchor='w')
+            t2 = tk.Label(inner, text=sub, font=(F_UI, 8), fg=DIM, bg=BG, anchor='w')
+            t2.pack(anchor='w')
+            for wdg in (box, inner, t1, t2):
+                wdg.configure(cursor='hand2')
+                wdg.bind('<Button-1>', lambda e, k=key: self.show_page(k))
+            self._nav[key] = {'box': box, 'bar': bar, 'inner': inner, 't1': t1, 't2': t2}
+
+        self.panel = tk.Frame(body, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        self.panel.pack(side='left', fill='both', expand=True, padx=(14, 0))
+
+    def show_page(self, key):
+        keys = [k for k, _t, _s in self.PAGES]
+        if key not in keys:
+            key = 'budget'
+        for k, n in self._nav.items():
+            on = (k == key)
+            bg = SURFACE if on else BG
+            for wdg in (n['box'], n['bar'], n['inner'], n['t1'], n['t2']):
+                wdg.configure(bg=bg)
+            n['t1'].configure(fg=(TEXT if on else MUTED))
+            n['t2'].configure(fg=(MUTED if on else DIM))
+        for k, pg in self._pages.items():
+            if k != key:
+                pg.pack_forget()
+        if key not in self._pages:
+            cls = {'budget': BudgetRulesPage, 'roi': RoiRulesPage,
+                   'general': GeneralSettingsPage, 'update': UpdatePage}[key]
+            self._pages[key] = cls(self.panel, self.app, self)
+        pg = self._pages[key]
+        pg.pack(fill='both', expand=True)
+        self._cur = key
+        try:
+            pg.on_show()
+        except Exception:
+            write_crash_log('settings.show_page(%s):\n%s' % (key, traceback.format_exc()))
+
+    def refresh(self, key=None):
+        """刷新当前（或指定）页面内容；主界面规则变化 / 更新检测完成后回调。"""
+        keys = [key] if key else list(self._pages.keys())
+        for k in keys:
+            pg = self._pages.get(k)
+            if pg is not None:
+                try:
+                    pg.on_show()
+                except Exception:
+                    write_crash_log('settings.refresh(%s):\n%s' % (k, traceback.format_exc()))
+
+    def close(self):
+        try:
+            if getattr(self.app, 'settings_win', None) is self:
+                self.app.settings_win = None
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+class BudgetRulesPage(tk.Frame):
+    """设置 → 预算预警规则：查看 / 新建 / 编辑 / 删除全部预算档位规则（含默认规则）。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        head = tk.Frame(self, bg=SURFACE)
+        head.pack(fill='x', padx=20, pady=(16, 4))
+        # 先把右侧按钮占住位置，左侧标题文字再用剩余宽度，避免按钮被长文字挤出边界
         Btn(head, '＋ 新建规则', self.add_rule, primary=True, width=9).pack(side='right')
+        htxt = tk.Frame(head, bg=SURFACE)
+        htxt.pack(side='left', fill='x', expand=True)
+        tk.Label(htxt, text='预算预警规则', font=(F_UI, 14, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        tk.Label(htxt, text='按调控预算范围匹配；多条命中取范围更窄的；默认规则兜底（可编辑 / 删除 / 恢复）',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE, justify='left',
+                 wraplength=600).pack(anchor='w', pady=(3, 0))
 
-        self.wrap = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
-        self.wrap.pack(fill='both', expand=True, padx=22, pady=(0, 12))
-        self.cv = tk.Canvas(self.wrap, bg=SURFACE, highlightthickness=0, bd=0)
-        self.sb = ttk.Scrollbar(self.wrap, orient='vertical', command=self.cv.yview,
-                                style='Q.Vertical.TScrollbar')
-        self.inner = tk.Frame(self.cv, bg=SURFACE)
-        self.inner_id = self.cv.create_window((0, 0), window=self.inner, anchor='nw')
-        self.cv.configure(yscrollcommand=self.sb.set)
-        self.sb.pack(side='right', fill='y')
-        self.cv.pack(side='left', fill='both', expand=True)
-        self.inner.bind('<Configure>',
-                        lambda e: self.cv.configure(scrollregion=self.cv.bbox('all')))
-        self.cv.bind('<Configure>',
-                     lambda e: self.cv.itemconfig(self.inner_id, width=e.width))
-        self.cv.bind('<MouseWheel>',
-                     lambda e: self.cv.yview_scroll(int(-e.delta / 120), 'units'))
+        self.wrap, self.inner = _scroll_area(self)
+        self.wrap.pack(fill='both', expand=True, padx=20, pady=(8, 8))
+        tk.Label(self, text='修改后立即生效并记住 · 默认规则也可编辑 / 删除或恢复',
+                 font=(F_UI, 9), fg=DIM, bg=SURFACE).pack(anchor='w', padx=20, pady=(0, 12))
+        self.render()
 
-        foot = tk.Frame(self, bg=BG)
-        foot.pack(fill='x', padx=22, pady=(0, 16))
-        tk.Label(foot, text='修改后立即生效并记住 · 默认规则也可编辑 / 删除或恢复',
-                 font=(F_UI, 9), fg=DIM, bg=BG).pack(side='left')
-        Btn(foot, '完成', self.close, width=5).pack(side='right')
+    def on_show(self):
+        self.render()
 
-    def refresh_rules(self):
+    def render(self):
         for ch in self.inner.winfo_children():
             ch.destroy()
         with lock:
@@ -3969,7 +4224,7 @@ class RuleManagerWindow(tk.Toplevel):
             tk.Label(left, text='规则 %d　·　%s' % (i + 1, title), font=(F_UI, 10, 'bold'),
                      fg=TEXT, bg=SURFACE).pack(anchor='w')
             tk.Label(left, text=detail, font=(F_UI, 9), fg=MUTED, bg=SURFACE,
-                     anchor='w', justify='left', wraplength=570).pack(anchor='w', pady=(4, 0))
+                     anchor='w', justify='left', wraplength=500).pack(anchor='w', pady=(4, 0))
         # 默认规则（未命中其他规则时兜底）：同样可编辑 / 删除 / 删除后恢复
         fb = tk.Frame(self.inner, bg='#F8F9FB', highlightbackground=LINE, highlightthickness=1)
         fb.pack(fill='x', padx=14, pady=(0 if normal else 14, 14))
@@ -3988,7 +4243,7 @@ class RuleManagerWindow(tk.Toplevel):
                      bg='#F8F9FB').pack(anchor='w')
             _title, detail = rule_detail(base)
             tk.Label(fbl, text=detail, font=(F_UI, 9), fg=MUTED, bg='#F8F9FB',
-                     anchor='w', justify='left', wraplength=560).pack(anchor='w', pady=(4, 0))
+                     anchor='w', justify='left', wraplength=490).pack(anchor='w', pady=(4, 0))
         else:
             fbl = tk.Frame(fb, bg='#F8F9FB')
             fbl.pack(side='left', fill='x', expand=True, padx=14, pady=10)
@@ -3996,7 +4251,7 @@ class RuleManagerWindow(tk.Toplevel):
                      bg='#F8F9FB').pack(anchor='w')
             tk.Label(fbl, text='未命中任何规则的任务不再发送预警；点右侧「恢复默认规则」可重新添加。',
                      font=(F_UI, 9), fg=MUTED, bg='#F8F9FB', anchor='w', justify='left',
-                     wraplength=520).pack(anchor='w', pady=(4, 0))
+                     wraplength=460).pack(anchor='w', pady=(4, 0))
             btns = tk.Frame(fb, bg='#F8F9FB')
             btns.pack(side='right', padx=12, pady=10)
             _mini_btn(btns, '恢复默认规则', self.restore_default_rule).pack(side='left')
@@ -4016,7 +4271,7 @@ class RuleManagerWindow(tk.Toplevel):
                        len(rs or []))
             rs.insert(idx, rl)
         self.app.apply_rules_change('新建规则')
-        self.refresh_rules()
+        self.render()
 
     def restore_default_rule(self):
         with lock:
@@ -4024,7 +4279,7 @@ class RuleManagerWindow(tk.Toplevel):
                 return
             store['rules'].append(new_base_rule())
         self.app.apply_rules_change('恢复默认规则')
-        self.refresh_rules()
+        self.render()
 
     def edit_rule(self, rule):
         dlg = RuleEditWindow(self, self.app, rule)
@@ -4037,40 +4292,303 @@ class RuleManagerWindow(tk.Toplevel):
                     store['rules'][i] = dict(dlg.result)
                     break
         self.app.apply_rules_change('编辑规则')
-        self.refresh_rules()
+        self.render()
 
     def delete_rule(self, rule):
+        top = self.winfo_toplevel()
         is_base = rule.get('id') == BASE_RULE_ID
         if is_base:
             _title, detail = rule_detail(rule)
             ok = messagebox.askyesno(
                 '删除默认规则',
                 '确定删除默认规则？\n\n%s\n\n删除后，未命中其他规则的任务将不再发送预警；'
-                '之后可在规则管理底部点「恢复默认规则」找回。' % detail, parent=self)
+                '之后可在「设置 → 预算预警规则」底部点「恢复默认规则」找回。' % detail, parent=top)
         else:
             title, detail = rule_detail(rule)
             ok = messagebox.askyesno(
                 '删除规则',
                 '确定删除这条规则？\n\n%s\n%s\n\n删除后，落在该范围的任务将改按其他规则 / 默认规则判断。'
-                % (title, detail), parent=self)
+                % (title, detail), parent=top)
         if not ok:
             return
         with lock:
             store['rules'] = [rl for rl in (store.get('rules') or [])
                               if rl.get('id') != rule.get('id')]
         self.app.apply_rules_change('删除默认规则' if is_base else '删除规则')
-        self.refresh_rules()
+        self.render()
 
-    def close(self):
+
+class RoiRulesPage(tk.Frame):
+    """设置 → 调控支付ROI规则：查看 / 新建 / 编辑 / 删除 / 启停。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        head = tk.Frame(self, bg=SURFACE)
+        head.pack(fill='x', padx=20, pady=(16, 4))
+        Btn(head, '＋ 新建 ROI 规则', self.add_rule, primary=True, width=12).pack(side='right')
+        htxt = tk.Frame(head, bg=SURFACE)
+        htxt.pack(side='left', fill='x', expand=True)
+        tk.Label(htxt, text='调控支付ROI 预警规则', font=(F_UI, 14, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        tk.Label(htxt, text='独立于预算档位规则；每条可设消耗前提 + ROI 阈值 / 比上一轮下降',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE, justify='left',
+                 wraplength=560).pack(anchor='w', pady=(3, 0))
+
+        tk.Label(self, justify='left', wraplength=660, font=(F_UI, 9), fg=MUTED, bg=SURFACE,
+                 text='每条规则可设：消耗前提（调控消耗 > X 才判）、预警条件（调控支付ROI 低于阈值 / 比上一轮下降 ≥ X%）、橙/红阈值。\n'
+                      '命中后和预算预警同一套提醒（橙色＝软件内；红色＝全屏红框＋顶部提醒条）；两边互不影响。'
+                 ).pack(anchor='w', padx=20, pady=(6, 6))
+
+        self.wrap, self.inner = _scroll_area(self)
+        self.wrap.pack(fill='both', expand=True, padx=20, pady=(4, 14))
+        self.render()
+
+    def on_show(self):
+        self.render()
+
+    def render(self):
+        for w in self.inner.winfo_children():
+            w.destroy()
+        with lock:
+            rules = [dict(x) for x in (store.get('roi_rules') or []) if isinstance(x, dict)]
+        if not rules:
+            tk.Label(self.inner, justify='left',
+                     text='还没有 ROI 规则 —— 点右上角「＋ 新建 ROI 规则」添加\n'
+                          '（例如：消耗 >20 且 ROI ≤4 橙 / ≤3 红；或 ROI 比上一轮下降 ≥10% 橙 / ≥20% 红）。',
+                     font=(F_UI, 10), fg=DIM, bg=SURFACE, padx=14, pady=18).pack(anchor='w')
+            return
+        for rr in rules:
+            en = bool(rr.get('enabled', True))
+            box = tk.Frame(self.inner, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+            box.pack(fill='x', padx=14, pady=(10, 0))
+            btns = tk.Frame(box, bg=SURFACE)
+            btns.pack(side='right', padx=12, pady=10)
+            _mini_btn(btns, '编辑', lambda r=rr: self.on_edit(r)).pack(side='left', padx=(0, 8))
+            _mini_btn(btns, ('停用' if en else '启用'), lambda r=rr: self.on_toggle(r)).pack(side='left', padx=(0, 8))
+            _mini_btn(btns, '删除', lambda r=rr: self.on_delete(r), danger=True).pack(side='left')
+            left = tk.Frame(box, bg=SURFACE)
+            left.pack(side='left', fill='x', expand=True, padx=14, pady=10)
+            tk.Label(left, text=('● ' if en else '○ ') + roi_rule_desc(rr),
+                     font=(F_UI, 10, 'bold' if en else 'normal'),
+                     fg=(TEXT if en else DIM), bg=SURFACE, anchor='w',
+                     justify='left', wraplength=440).pack(anchor='w')
+        tk.Frame(self.inner, bg=SURFACE, height=12).pack()
+
+    def add_rule(self):
+        RoiRuleEditWindow(self, self.app, None)
+
+    def on_edit(self, rr):
+        RoiRuleEditWindow(self, self.app, rr)
+
+    def on_delete(self, rr):
+        if messagebox.askokcancel('删除 ROI 规则', '删除这条 ROI 规则？\n%s' % roi_rule_desc(rr),
+                                  parent=self.winfo_toplevel()):
+            self.app.delete_roi_rule(rr.get('id'))
+
+    def on_toggle(self, rr):
+        self.app.toggle_roi_rule(rr.get('id'))
+
+
+class GeneralSettingsPage(tk.Frame):
+    """设置 → 通用设置：重复提醒间隔、暂停全部预警、预览预警。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        tk.Label(self, text='通用设置', font=(F_UI, 14, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(self, text='影响提醒节奏的基础选项（和预算 / ROI 规则分开保存）', font=(F_UI, 9),
+                 fg=MUTED, bg=SURFACE).pack(anchor='w', padx=20, pady=(0, 10))
+
+        # ── 重复提醒间隔 ──
+        box = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        box.pack(fill='x', padx=20, pady=(0, 12))
+        inner = tk.Frame(box, bg=SURFACE)
+        inner.pack(fill='x', padx=16, pady=14)
+        tk.Label(inner, text='重复提醒间隔', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        r = tk.Frame(inner, bg=SURFACE)
+        r.pack(anchor='w', pady=(8, 0))
+        tk.Label(r, text='同一批红色任务持续没处理时，每隔', font=(F_UI, 10), fg=TEXT, bg=SURFACE).pack(side='left')
+        self.ded_var = tk.StringVar()
+        tk.Entry(r, textvariable=self.ded_var, width=5, font=(F_NUM, 11), bg=SURFACE2, fg=TEXT,
+                 insertbackground=TEXT, relief='flat', highlightbackground=LINE,
+                 highlightthickness=1, bd=0, justify='center').pack(side='left', padx=6, ipady=4)
+        tk.Label(r, text='分钟重新提醒一次', font=(F_UI, 10), fg=TEXT, bg=SURFACE).pack(side='left')
+        tk.Label(inner, text='最小0.5分钟。只影响同一批任务重复弹提醒的频率；有新的任务变红会立刻提醒，采集与判断不受影响。',
+                 font=(F_UI, 8), fg=MUTED, bg=SURFACE, justify='left',
+                 wraplength=700).pack(anchor='w', pady=(6, 0))
+
+        # ── 预警开关 ──
+        box2 = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        box2.pack(fill='x', padx=20, pady=(0, 12))
+        inner2 = tk.Frame(box2, bg=SURFACE)
+        inner2.pack(fill='x', padx=16, pady=14)
+        tk.Label(inner2, text='预警开关', font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        self.pause_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(inner2, text='暂停全部预警（橙色软件内 + 红色全屏都不提醒；采集照常进行）',
+                       variable=self.pause_var, font=(F_UI, 10), fg=TEXT, bg=SURFACE,
+                       activebackground=SURFACE, activeforeground=TEXT, selectcolor=SURFACE,
+                       highlightthickness=0, bd=0, anchor='w').pack(anchor='w', pady=(8, 0))
+        tk.Label(inner2, text='单个直播间的「暂停预警」「暂停监控」仍在监控卡片上单独设置，不受这里影响。',
+                 font=(F_UI, 8), fg=MUTED, bg=SURFACE, justify='left',
+                 wraplength=700).pack(anchor='w', pady=(4, 0))
+
+        # ── 按钮 ──
+        btns = tk.Frame(self, bg=SURFACE)
+        btns.pack(fill='x', padx=20, pady=(2, 10))
+        Btn(btns, '应用', self.apply, primary=True, width=5).pack(side='left')
+        Btn(btns, '预览预警', self.preview, width=7).pack(side='left', padx=(10, 0))
+        self.saved_hint = tk.Label(btns, text='', font=(F_UI, 9), fg=GREEN, bg=SURFACE)
+        self.saved_hint.pack(side='left', padx=(12, 0))
+
+        tk.Label(self, text='提示：预算规则、ROI规则分别归类在左侧对应页面；主界面「预警规则」卡片随时显示当前生效的规则摘要。',
+                 font=(F_UI, 8), fg=DIM, bg=SURFACE, justify='left', wraplength=700,
+                 anchor='w').pack(anchor='w', padx=20, pady=(4, 0))
+
+    def on_show(self):
+        self.ded_var.set('%g' % store['dedup_min'])
+        self.pause_var.set(bool(store.get('paused')))
+        self.saved_hint.configure(text='')
+
+    def apply(self):
+        ok, msg = self.app.apply_general_settings(self.ded_var.get(), bool(self.pause_var.get()))
+        if ok:
+            self.on_show()
+        self.saved_hint.configure(text=('✓ ' + msg) if ok else ('⚠ ' + msg),
+                                  fg=(GREEN if ok else ACCENT_D))
+
+    def preview(self):
+        self.app.test_alert()
+
+
+class UpdatePage(tk.Frame):
+    """设置 → 版本与更新：当前版本、启动自动检测、手动检测、打开发布页 / 下载新版本。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        tk.Label(self, text='版本与更新', font=(F_UI, 14, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', padx=20, pady=(16, 2))
+        tk.Label(self, text='每次启动软件自动检测 GitHub 仓库是否有新版本；也可以随时在这里手动检测',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE).pack(anchor='w', padx=20, pady=(0, 10))
+
+        # ── 当前版本 ──
+        box = tk.Frame(self, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        box.pack(fill='x', padx=20, pady=(0, 10))
+        inner = tk.Frame(box, bg=SURFACE)
+        inner.pack(fill='x', padx=16, pady=14)
+        r1 = tk.Frame(inner, bg=SURFACE)
+        r1.pack(fill='x')
+        tk.Label(r1, text='当前软件版本', font=(F_UI, 10), fg=MUTED, bg=SURFACE).pack(side='left')
+        tk.Label(r1, text='v' + APP_VERSION, font=(F_NUM, 13, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(side='left', padx=(10, 0))
+        tk.Label(r1, text='配套扩展 v' + ext_expected_version(), font=(F_UI, 9), fg=MUTED,
+                 bg=SURFACE).pack(side='right')
+        tk.Label(inner, text='GitHub 仓库：%s' % GITHUB_REPO, font=(F_UI, 8), fg=DIM,
+                 bg=SURFACE).pack(anchor='w', pady=(8, 0))
+        tk.Label(inner, text='发布页：%s' % GITHUB_RELEASES_URL, font=(F_UI, 8), fg=DIM,
+                 bg=SURFACE).pack(anchor='w', pady=(2, 0))
+
+        # ── 启动自动检测 ──
+        self.auto_var = tk.BooleanVar(value=bool(store.get('auto_check_update', True)))
+        tk.Checkbutton(self, text='每次启动软件时自动检测 GitHub 是否有新版本',
+                       variable=self.auto_var, command=self.on_toggle_auto,
+                       font=(F_UI, 10), fg=TEXT, bg=SURFACE, activebackground=SURFACE,
+                       activeforeground=TEXT, selectcolor=SURFACE, highlightthickness=0,
+                       bd=0, anchor='w').pack(anchor='w', padx=20, pady=(0, 10))
+
+        # ── 检测结果 ──
+        box2 = tk.Frame(self, bg='#F8F9FB', highlightbackground=LINE, highlightthickness=1)
+        box2.pack(fill='x', padx=20, pady=(0, 12))
+        inner2 = tk.Frame(box2, bg='#F8F9FB')
+        inner2.pack(fill='x', padx=16, pady=12)
+        self.state_dot = tk.Label(inner2, text='●', font=(F_NUM, 12), fg=DIM, bg='#F8F9FB')
+        self.state_dot.pack(side='left', anchor='n', pady=(2, 0))
+        mid = tk.Frame(inner2, bg='#F8F9FB')
+        mid.pack(side='left', fill='x', expand=True, padx=(8, 0))
+        self.state_lbl = tk.Label(mid, text='尚未检测', font=(F_UI, 11, 'bold'), fg=TEXT,
+                                  bg='#F8F9FB', anchor='w', justify='left')
+        self.state_lbl.pack(anchor='w')
+        self.detail_lbl = tk.Label(mid, text='', font=(F_UI, 9), fg=MUTED, bg='#F8F9FB',
+                                   anchor='w', justify='left', wraplength=600)
+        self.detail_lbl.pack(anchor='w', pady=(4, 0))
+
+        btns = tk.Frame(self, bg=SURFACE)
+        btns.pack(fill='x', padx=20, pady=(0, 10))
+        self.check_btn = Btn(btns, '立即检测更新', self.check_now, primary=True, width=10)
+        self.check_btn.pack(side='left')
+        self.open_btn = Btn(btns, '打开发布页', self.open_release_page, width=8)
+        self.open_btn.pack(side='left', padx=(10, 0))
+        self.dl_btn = Btn(btns, '下载新版本', self.open_zip, primary=True, width=10)
+
+        tk.Label(self, text='最新版本说明', font=(F_UI, 10, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(anchor='w', padx=20, pady=(4, 4))
+        self.notes = tk.Text(self, height=7, font=(F_UI, 9), fg=TEXT, bg=SURFACE2, relief='flat',
+                             bd=0, wrap='word', padx=10, pady=8, highlightthickness=0)
+        self.notes.pack(fill='both', expand=True, padx=20, pady=(0, 14))
+        self.notes.configure(state='disabled')
+
+    def on_show(self):
+        self.refresh_view()
+
+    def on_toggle_auto(self):
+        self.app.set_auto_check_update(bool(self.auto_var.get()))
+
+    def refresh_view(self):
+        info = get_update_info()
+        state, msg = update_state()
         try:
-            if self.app.rule_win is self:
-                self.app.rule_win = None
+            self.auto_var.set(bool(store.get('auto_check_update', True)))
         except Exception:
             pass
-        try:
-            self.destroy()
-        except Exception:
-            pass
+        col = {'checking': AMBER, 'error': ACCENT, 'latest': GREEN, 'newer': ACCENT, 'idle': DIM}[state]
+        self.state_dot.configure(fg=col)
+        self.state_lbl.configure(text=msg,
+                                 fg=(ACCENT_D if state in ('newer', 'error') else TEXT))
+        bits = []
+        if info.get('checked_at'):
+            bits.append('上次检测：' + datetime.fromtimestamp(info['checked_at']).strftime('%Y-%m-%d %H:%M:%S'))
+        if info.get('ok') and info.get('name'):
+            bits.append('GitHub 最新 Release：%s（%s）' % (info.get('name'), info.get('tag') or ''))
+        if state == 'error':
+            bits.append('请检查网络后重试（国内网络访问 GitHub 可能需要代理 / 加速）')
+        self.detail_lbl.configure(text='　·　'.join(bits) if bits else '尚未检测过，点「立即检测更新」可手动检测')
+        self.check_btn.configure(text=('检测中…' if state == 'checking' else '立即检测更新'))
+        if state == 'newer' and info.get('zip_url'):
+            # 按钮宽度固定 10 个字：文本别带版本号（版本号已在上面状态行显示），否则会被裁掉
+            self.dl_btn.configure(text='下载新版本')
+            if not self.dl_btn.winfo_ismapped():
+                self.dl_btn.pack(side='left', padx=(10, 0))
+        else:
+            try:
+                self.dl_btn.pack_forget()
+            except Exception:
+                pass
+        body = (info.get('body') or '').strip() if state != 'error' else ''
+        self.notes.configure(state='normal')
+        self.notes.delete('1.0', 'end')
+        if body:
+            self.notes.insert('1.0', body)
+        elif info.get('ok'):
+            self.notes.insert('1.0', '这个 Release 没有填写更新说明。')
+        else:
+            self.notes.insert('1.0', '还没有检测到最新版本说明（尚未检测或检测失败）。')
+        self.notes.configure(state='disabled')
+
+    def check_now(self):
+        self.app.check_update_manual()
+
+    def open_release_page(self):
+        info = get_update_info()
+        self.app.open_url(info.get('html_url') or GITHUB_RELEASES_URL)
+
+    def open_zip(self):
+        info = get_update_info()
+        if info.get('zip_url'):
+            self.app.open_url(info['zip_url'])
 
 
 class App(tk.Tk):
@@ -4083,7 +4601,7 @@ class App(tk.Tk):
         self.minsize(1060, 780)
         self.configure(bg=BG)
         self.alert_win = None
-        self.rule_win = None
+        self.settings_win = None
         store['cmd_seq'] = int(time.time() * 1000)   # 序号用毫秒时间戳起算，重启后扩展也不会漏指令
         load_snapshot()
         self.protocol('WM_DELETE_WINDOW', self.quit_app)
@@ -4094,7 +4612,8 @@ class App(tk.Tk):
         self.after(1000, self.tick)
         threading.Thread(target=serve, daemon=True).start()
         self.after(420, self._initial_sync)
-        log('等待扩展推送 · 每 5 分钟自动刷新采集')
+        self.after(2500, self._startup_update_check)
+        log('等待扩展推送 · 每 5 分钟自动刷新采集 · 当前版本 v%s' % APP_VERSION)
 
     def _initial_sync(self):
         """窗口显示后：请扩展立刻上报一次（只读采集）；运行日志小窗不自动打开，点「运行日志」才显示。"""
@@ -4263,70 +4782,29 @@ class App(tk.Tk):
         self.stat_labels['red'].configure(fg=ACCENT)
         self.stat_labels['rooms'].configure(fg=GREEN)
 
-        # 设置区（第 1 行：默认规则阈值 + 去重间隔 + 暂停；第 2 行：规则摘要 + 规则管理 / 新建规则）
+        # 预警规则卡片：规则设置全部归类到「⚙ 设置」窗口（预算规则 / ROI 规则 / 通用设置 / 版本与更新）
         cfg = Card(self, height=134, pad=12)
         cfg.pack(fill='x', padx=30, pady=(0, 12))
         b = cfg.body
         row1 = tk.Frame(b, bg=SURFACE)
         row1.pack(fill='x')
-        self.thr_title = tk.Label(row1, text='默认规则', font=(F_UI, 10), fg=MUTED,
-                                  bg=SURFACE)
-        self.thr_title.pack(side='left', padx=(0, 8))
-        self.thr_o_pre = tk.Label(row1, text='橙色预警 ≥', font=(F_UI, 10), fg=ORANGE_D,
-                                  bg=SURFACE)
-        self.thr_o_pre.pack(side='left', padx=(0, 0))
-        self.o_thr = tk.StringVar()
-        self.o_thr_entry = tk.Entry(row1, textvariable=self.o_thr, width=4, font=(F_NUM, 11),
-                                    bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
-                                    highlightbackground=LINE, highlightthickness=1, bd=0,
-                                    justify='center')
-        self.o_thr_entry.pack(side='left', padx=(8, 4), ipady=5)
-        self.thr_o_unit = tk.Label(row1, text='%', font=(F_UI, 9), fg=DIM, bg=SURFACE)
-        self.thr_o_unit.pack(side='left', padx=(0, 8))
-
-        self.thr_r_pre = tk.Label(row1, text='红色全屏 ≥', font=(F_UI, 10), fg=ACCENT_D,
-                                  bg=SURFACE)
-        self.thr_r_pre.pack(side='left')
-        self.r_thr = tk.StringVar(value='%g' % store['warn_red'])
-        self.r_thr_entry = tk.Entry(row1, textvariable=self.r_thr, width=4, font=(F_NUM, 11),
-                                    bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
-                                    highlightbackground=LINE, highlightthickness=1, bd=0,
-                                    justify='center')
-        self.r_thr_entry.pack(side='left', padx=(8, 4), ipady=5)
-        self.thr_r_unit = tk.Label(row1, text='%', font=(F_UI, 9), fg=DIM, bg=SURFACE)
-        self.thr_r_unit.pack(side='left', padx=(0, 8))
-
-        tk.Label(row1, text='间隔', font=(F_UI, 10), fg=MUTED, bg=SURFACE).pack(side='left')
-        self.ded = tk.StringVar(value='%g' % store['dedup_min'])
-        tk.Entry(row1, textvariable=self.ded, width=4, font=(F_NUM, 11),
-                 bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief='flat',
-                 highlightbackground=LINE, highlightthickness=1, bd=0,
-                 justify='center').pack(side='left', padx=(8, 4), ipady=5)
-        tk.Label(row1, text='分钟', font=(F_UI, 9), fg=DIM, bg=SURFACE).pack(side='left', padx=(0, 10))
-
-        self.pause_var = tk.BooleanVar(value=False)
-        self.pause_btn = tk.Checkbutton(row1, text='暂停预警', variable=self.pause_var,
-                                        font=(F_UI, 10), fg=MUTED, bg=SURFACE2,
-                                        activebackground=SURFACE2, activeforeground=MUTED,
-                                        selectcolor=SURFACE2, indicatoron=False,
-                                        relief='flat', bd=0, padx=6, pady=5,
-                                        command=self._toggle_pause)
-        self.pause_btn.pack(side='left', padx=(0, 10))
-        Btn(row1, '应用', self.apply_cfg, width=4).pack(side='right', padx=(10, 0))
-        Btn(row1, '预览预警', self.test_alert, width=5).pack(side='right')
+        tk.Label(row1, text='预警规则', font=(F_UI, 11, 'bold'), fg=TEXT,
+                 bg=SURFACE).pack(side='left')
+        self.update_badge = tk.Label(row1, text='', font=(F_UI, 10, 'bold'), fg=ACCENT_D,
+                                     bg=SURFACE, cursor='hand2')
+        self.update_badge.bind('<Button-1>', lambda e: self.open_settings('update'))
+        self._rule_hint = tk.Label(row1, text='预算档位规则 / 调控支付ROI规则 / 通用设置 / 版本更新 都归类在「⚙ 设置」里',
+                                   font=(F_UI, 8), fg=DIM, bg=SURFACE)
+        self._rule_hint.pack(side='left', padx=(12, 0))
+        self.settings_btn = Btn(row1, '⚙ 设置', self.open_settings, primary=True, width=6)
+        self.settings_btn.pack(side='right')
+        Btn(row1, '预览预警', self.test_alert, width=5).pack(side='right', padx=(0, 8))
 
         row2 = tk.Frame(b, bg=SURFACE)
         row2.pack(fill='x', pady=(8, 0))
-        self.rule_new_btn = _mini_btn(row2, '＋ 新建规则', self.open_new_rule, primary=True)
-        self.rule_new_btn.pack(side='right', padx=(8, 0))
-        self.rule_mgr_btn = _mini_btn(row2, '规则管理', self.open_rule_manager)
-        self.rule_mgr_btn.pack(side='right', pady=0)
-        self.roi_rule_btn = _mini_btn(row2, 'ROI 规则', self.open_roi_rule_window)
-        self.roi_rule_btn.pack(side='right', pady=0, padx=(0, 6))
         self.rule_label = tk.Label(row2, text=rules_brief(), font=(F_UI, 8), fg=MUTED,
                                    bg=SURFACE, anchor='w', justify='left')
         self.rule_label.pack(side='left', fill='x', expand=True, padx=(0, 10))
-        self._sync_thr_ui()
 
         # 主体：预警 / 接近阈值列表（整行铺满，运行日志已独立为小窗）
         main = tk.Frame(self, bg=BG)
@@ -4363,7 +4841,7 @@ class App(tk.Tk):
         hairline(self, LINE).pack(fill='x', padx=30)
         bottom = tk.Frame(self, bg=BG)
         bottom.pack(fill='x', padx=30, pady=10)
-        tk.Label(bottom, text='数据仅在本机流转  ·  扩展复用现有登录态，无需重新登录',
+        tk.Label(bottom, text='v%s  ·  数据仅在本机流转  ·  扩展复用现有登录态，无需重新登录' % APP_VERSION,
                  font=(F_UI, 9), fg=DIM, bg=BG).pack(side='left')
         Btn(bottom, '退出', self.quit_app, width=6).pack(side='right')
         Btn(bottom, '安装说明', self.show_help, width=8).pack(side='right', padx=(0, 8))
@@ -4683,147 +5161,152 @@ class App(tk.Tk):
         except Exception:
             pass
 
-    def _toggle_pause(self):
-        on = self.pause_var.get()
-        self.pause_btn.configure(bg=ACCENT if on else SURFACE2,
-                                 fg='#FFFFFF' if on else MUTED,
-                                 selectcolor=ACCENT if on else SURFACE2,
-                                 activebackground=ACCENT if on else SURFACE2)
-        self.apply_cfg()
-
-    def _sync_thr_ui(self):
-        """主界面顶部输入框跟随「默认规则」：存在→显示其阈值/方式；被删除→清空并禁用。"""
-        with lock:
-            base = get_base_rule()
-            base = dict(base) if base else None
+    def apply_general_settings(self, ded_str, paused):
+        """设置 → 通用设置 的「应用」：重复提醒间隔 + 暂停全部预警。返回 (ok, msg)。"""
         try:
-            if base is not None:
-                mode = 'remain' if base.get('mode') == 'remain' else 'pct'
-                self.thr_title.configure(text='默认规则')
-                self.thr_o_pre.configure(text=('橙色 余额<' if mode == 'remain' else '橙色预警 ≥'))
-                self.thr_r_pre.configure(text=('红色 余额<' if mode == 'remain' else '红色全屏 ≥'))
-                self.thr_o_unit.configure(text=('元' if mode == 'remain' else '%'))
-                self.thr_r_unit.configure(text=('元' if mode == 'remain' else '%'))
-                self.o_thr.set(_fmt_num(base.get('orange')))
-                self.r_thr.set(_fmt_num(base.get('red')))
-                self.o_thr_entry.configure(state='normal', bg=SURFACE2, fg=TEXT)
-                self.r_thr_entry.configure(state='normal', bg=SURFACE2, fg=TEXT)
-            else:
-                self.thr_title.configure(text='默认规则已删除')
-                self.thr_o_pre.configure(text='')
-                self.thr_r_pre.configure(text='')
-                self.thr_o_unit.configure(text='')
-                self.thr_r_unit.configure(text='')
-                self.o_thr.set('')
-                self.r_thr.set('')
-                self.o_thr_entry.configure(state='disabled', bg='#EEF1F4', fg=DIM)
-                self.r_thr_entry.configure(state='disabled', bg='#EEF1F4', fg=DIM)
-        except Exception:
-            pass
-
-    def apply_cfg(self):
-        with lock:
-            base = get_base_rule()
-            base = dict(base) if base else None
-        try:
-            d = float(self.ded.get())
+            d = float(str(ded_str).strip())
         except (TypeError, ValueError):
-            log('设置无效，请输入数字')
-            return
-        o = r = None
-        if base is not None:
-            try:
-                o = float(self.o_thr.get())
-                r = float(self.r_thr.get())
-            except (TypeError, ValueError):
-                log('设置无效，请输入数字')
-                return
-            if base.get('mode') == 'remain':
-                if not (0 <= r < o):
-                    log('设置无效：按剩余预算需满足 0 ≤ 红色预警 < 橙色预警')
-                    return
-            elif not (0 < o < r <= 100):
-                log('设置无效：需满足 0 < 橙色预警 < 红色预警 ≤ 100')
-                return
+            log('通用设置无效：重复提醒间隔请输入数字')
+            return False, '请输入数字'
+        if not math.isfinite(d):
+            return False, '请输入数字'
         d = max(0.5, d)
-        paused = self.pause_var.get()
-        clears = []
+        paused = bool(paused)
         with lock:
             old_d, old_paused = store['dedup_min'], store['paused']
-            base_now = get_base_rule()
-            changed = False
-            if base_now is not None and o is not None and r is not None:
-                if (round(o, 4) != round(float(base_now.get('orange') or 0.0), 4)
-                        or round(r, 4) != round(float(base_now.get('red') or 0.0), 4)):
-                    base_now['orange'] = o
-                    base_now['red'] = r
-                    changed = True
-            if base_now is not None:
-                sync_warn_from_base()
             store['dedup_min'] = d
             store['paused'] = paused
-            rules_now = [dict(x) for x in (store.get('rules') or [])]
-            base_after = dict(base_now) if base_now is not None else None
-            # 立即按新阈值重算各直播间 + 总表，不等下一次上报
-            for key, mon in store['monitors'].items():
-                if not (mon.get('rows') or []):
-                    continue
-                r_hits, o_hits = classify(mon.get('rows') or [], store['warn_orange'],
-                                          store['warn_red'], rules_now)
-                mon['hits'] = r_hits
-                mon['orange'] = o_hits
-                if not r_hits:
-                    mon['last_alert_key'] = ''
-                    mon['last_alert_at'] = 0
-                    if mon.get('hl_key'):
-                        mon['hl_key'] = ''
-                        clears.append((key, mon.get('browser_id') or ''))
-                elif changed:
-                    # 阈值改了：红色名单按新阈值重新评估，等下一次上报按新名单重新提醒
-                    mon['last_alert_key'] = ''
-                    mon['last_alert_at'] = 0
-                    mon['hl_key'] = ''
-            rebuild_aggregates()
-            agg_red = len(store['hits'])
-            dirty = (changed or round(d, 4) != round(old_d, 4) or paused != old_paused)
-        for key, bid0 in clears:
-            try:
-                enqueue_clear(bid0, key)
-            except Exception:
-                pass
+            dirty = (round(d, 4) != round(old_d, 4) or paused != old_paused)
         if dirty:
             try:
                 save_snapshot()
             except Exception:
                 pass
-        if base_after is None:
-            base_txt = '默认规则已删除（未命中任何规则的任务不预警）'
-        elif base_after.get('mode') == 'remain':
-            base_txt = '默认规则：剩余预算 <%g 元 橙 / <%g 元 红' % (
-                base_after.get('orange'), base_after.get('red'))
-        else:
-            base_txt = '默认规则：占比 ≥%g%% 橙 / ≥%g%% 红' % (
-                base_after.get('orange'), base_after.get('red'))
-        log('设置已应用 · %s · 去重 %.1f 分钟 / 暂停=%s · 当前规则：%s'
-            % (base_txt, d, paused,
-               '；'.join(rule_line_short(x) for x in rules_now) or '无'))
-        self._sync_thr_ui()
-        try:
-            self.rule_label.configure(text=rules_brief())
-        except Exception:
-            pass
-        if clears:
-            log('阈值调整后红色预警已解除：已清除 %d 个直播间的页面高亮标记' % len(clears))
-        if agg_red == 0:
-            self.close_alert_if_open()
+        log('通用设置已应用 · 重复提醒间隔 %.1f 分钟 · 暂停全部预警=%s' % (d, paused))
         self.refresh()
+        return True, '已应用'
+
+    def set_auto_check_update(self, on):
+        """设置 → 版本与更新：是否每次启动自动检测新版本。"""
+        on = bool(on)
+        with lock:
+            changed = bool(store.get('auto_check_update', True)) != on
+            store['auto_check_update'] = on
         if changed:
-            # 请扩展立刻重新采集一次，按新阈值刷新预警（只读）
             try:
-                request_report()
+                save_snapshot()
             except Exception:
                 pass
+            log('启动时自动检测新版本：%s' % ('开' if on else '关'))
 
+    def open_settings(self, page='budget'):
+        """「⚙ 设置」：所有规则设置归类到这里（预算规则 / ROI 规则 / 通用设置 / 版本与更新）。"""
+        w = getattr(self, 'settings_win', None)
+        try:
+            if w is not None and w.winfo_exists():
+                w.show_page(page)
+                w.deiconify()
+                w.lift()
+                w.focus_force()
+                return
+        except Exception:
+            pass
+        try:
+            self.settings_win = SettingsWindow(self, self, page)
+        except Exception:
+            write_crash_log('open_settings:\n' + traceback.format_exc())
+
+    def refresh_settings_page(self, key=None):
+        """规则 / 更新状态变化后，刷新已打开的设置窗口（指定 page 或全部已建页面）。"""
+        try:
+            w = getattr(self, 'settings_win', None)
+            if w is not None and w.winfo_exists():
+                w.refresh(key)
+        except Exception:
+            pass
+
+    def _startup_update_check(self):
+        """启动后自动检测一次 GitHub 是否有新版本（后台线程，不阻塞界面；可在设置里关掉）。"""
+        try:
+            if not store.get('auto_check_update', True):
+                log('启动检测更新：已关闭（可在「⚙ 设置 → 版本与更新」重新开启）')
+                return
+            if start_update_check(manual=False):
+                log('启动检测更新：正在检测 GitHub 是否有新版本…')
+        except Exception:
+            write_crash_log('_startup_update_check:\n' + traceback.format_exc())
+
+    def check_update_manual(self):
+        """设置 → 版本与更新 →「立即检测更新」。"""
+        ok = start_update_check(manual=True)
+        log('正在检测 GitHub 最新版本…' if ok else '正在检测中，请稍候…')
+        self.refresh_settings_page('update')
+
+    def on_update_checked(self, ev):
+        """后台检测完成：更新提示、刷新设置页；发现新版本时询问是否打开发布页。"""
+        manual = bool((ev or {}).get('manual'))
+        st, msg = update_state()
+        info = get_update_info()
+        log('检查更新：' + msg)
+        self._render_update_badge()
+        self.refresh_settings_page('update')
+        try:
+            w = getattr(self, 'settings_win', None)
+            top = w if (w is not None and w.winfo_exists()) else self
+        except Exception:
+            top = self
+        if st == 'newer':
+            url = info.get('html_url') or GITHUB_RELEASES_URL
+            try:
+                yes = messagebox.askyesno(
+                    '发现新版本',
+                    '%s\n\n是否打开 GitHub 发布页查看更新说明并下载？\n%s\n\n'
+                    '（下载新发布包后解压覆盖即可，已保存的账号、规则都会保留）' % (msg, url),
+                    parent=top)
+            except Exception:
+                yes = False
+            if yes:
+                self.open_url(url)
+        elif manual:
+            if st == 'latest':
+                messagebox.showinfo('检查更新', msg, parent=top)
+            elif st == 'error':
+                messagebox.showwarning(
+                    '检查更新',
+                    msg + '\n\n请检查网络后重试（国内网络访问 GitHub 可能需要代理 / 加速）。',
+                    parent=top)
+
+    def _render_update_badge(self):
+        """主界面「预警规则」标题旁的新版本提示（只有发现新版本时才显示，点它进「设置 → 版本与更新」）。
+        显示时先收起旁边那句灰色说明，避免文字挤在一起被按钮裁掉；恢复「已是最新」后再显示回来。"""
+        try:
+            st, _msg = update_state()
+            hint = getattr(self, '_rule_hint', None)
+            if st == 'newer':
+                info = get_update_info()
+                self.update_badge.configure(text='⬆ 发现新版本 %s · 查看' % (info.get('tag') or ''))
+                if not self.update_badge.winfo_ismapped():
+                    if hint is not None:
+                        self.update_badge.pack(side='left', padx=(12, 0), before=hint)
+                    else:
+                        self.update_badge.pack(side='left', padx=(12, 0))
+                if hint is not None:
+                    hint.pack_forget()
+            else:
+                self.update_badge.pack_forget()
+                if hint is not None and not hint.winfo_ismapped():
+                    hint.pack(side='left', padx=(12, 0))
+        except Exception:
+            pass
+
+    def open_url(self, url):
+        """用系统默认浏览器打开链接（GitHub 发布页 / 下载地址）。"""
+        try:
+            webbrowser.open(str(url))
+            return True
+        except Exception:
+            write_crash_log('open_url(%s):\n%s' % (url, traceback.format_exc()))
+            return False
 
     def test_alert(self, auto_close_ms=20000):
         demo = [
@@ -4838,23 +5321,6 @@ class App(tk.Tk):
         log('已弹出预览红色全屏预警（示例数据，非真实命中）')
         if auto_close_ms:
             self.after(auto_close_ms, self.close_alert_if_open)
-
-    def open_roi_rule_window(self):
-        """「ROI 规则」：调控支付ROI 预警规则管理（独立设置，和预算档位规则分开）。"""
-        w = getattr(self, 'roi_rule_win', None)
-        try:
-            if w is not None and w.winfo_exists():
-                w.deiconify()
-                w.lift()
-                w.focus_force()
-                w.render()
-                return
-        except Exception:
-            pass
-        try:
-            self.roi_rule_win = RoiRuleManagerWindow(self, self)
-        except Exception:
-            write_crash_log('open_roi_rule_window:\n' + traceback.format_exc())
 
     def save_roi_rule(self, rule):
         """新增 / 更新一条 ROI 规则并立即重算。"""
@@ -4918,43 +5384,11 @@ class App(tk.Tk):
             except Exception:
                 pass
         self.refresh()
-        try:
-            w = getattr(self, 'roi_rule_win', None)
-            if w is not None and w.winfo_exists():
-                w.render()
-        except Exception:
-            pass
+        self.refresh_settings_page('roi')
         try:
             request_report()
         except Exception:
             pass
-
-    def open_rule_manager(self):
-        if self.rule_win is not None:
-            try:
-                if self.rule_win.winfo_exists():
-                    self.rule_win.deiconify()
-                    self.rule_win.lift()
-                    self.rule_win.focus_force()
-                    return
-            except Exception:
-                pass
-            self.rule_win = None
-        try:
-            self.rule_win = RuleManagerWindow(self, self)
-        except Exception:
-            write_crash_log('open_rule_manager://n' + traceback.format_exc())
-
-    def open_new_rule(self):
-        """主界面「＋ 新建规则」：打开规则管理并直接弹出新建规则表单。"""
-        self.open_rule_manager()
-        win = self.rule_win
-        if win is None:
-            return
-        try:
-            win.add_rule()
-        except Exception:
-            write_crash_log('open_new_rule://n' + traceback.format_exc())
 
     def apply_rules_change(self, note='规则已更新'):
         """规则新建 / 编辑 / 删除后：立即重算全部直播间、持久化、通知扩展重新采集并刷新界面。"""
@@ -4987,7 +5421,7 @@ class App(tk.Tk):
             save_snapshot()
         except Exception:
             pass
-        self._sync_thr_ui()
+        self.refresh_settings_page('budget')
         try:
             self.rule_label.configure(text=rules_brief())
         except Exception:
@@ -5054,28 +5488,36 @@ class App(tk.Tk):
             '  也能查看并「恢复 / 彻底删除」已删除的账号，以及「⚠ 彻底删除全部存档」。\n'
             '· 顶部「🔍 一键识别」：扫描本机装了本扩展的 Chrome / Edge 个人资料，并请它们立刻扫描当前打开的\n'
             '  千川网页来区分直播间（一个个人资料 / 一个标签分组 = 一个直播间；没打开的个人资料先打开再扫）。\n\n'
-            '【预警规则（可自定义：主界面「＋ 新建规则」/「规则管理」）】\n'
-            '· 每条规则可选「调控预算范围」：下限（大于 / 大于等于 / 不限制）～ 上限\n'
+            '【⚙ 设置（所有规则设置归类在这里：主界面「预警规则」卡片 → 右侧「⚙ 设置」按钮）】\n'
+            '· 设置窗口左侧分 4 类：① 预算预警规则  ② 调控支付ROI规则  ③ 通用设置  ④ 版本与更新；\n'
+            '  主界面「预警规则」卡片始终显示当前生效的全部规则摘要，改完立即生效。\n'
+            '· 预算预警规则：每条规则可选「调控预算范围」：下限（大于 / 大于等于 / 不限制）～ 上限\n'
             '  （小于 / 小于等于 / 不限制），再选「监控方式」：按消耗占比（%）或按剩余预算（元），\n'
             '  并分别设置橙色（软件内）/ 红色（全屏）阈值。\n'
             '· 默认档位：预算<200：占比 ≥40%橙 / ≥50%红；预算>1000：剩余 <500橙 / <300红；\n'
             '  预算>2000：剩余 <800橙 / <500红（范围更窄，优先于 >1000 档）。\n'
             '· 默认规则（全部预算兜底）：未命中其他规则的任务按它判断（初始按占比 ≥50%橙 / ≥70%红，\n'
-            '  当前阈值以软件顶部「默认规则」显示为准）。\n'
-            '  它就在「规则管理」底部，同样可编辑（改范围 / 方式 / 阈值）或删除；删除后未命中任何\n'
-            '  规则的任务不再预警，可点「恢复默认规则」找回。主界面顶部「默认规则」输入框可直接改\n'
-            '  它的阈值（改完点「应用」立即生效并记住；默认规则被删除时该输入框会禁用）。\n'
+            '  当前阈值以「设置 → 预算预警规则」底部灰底那条默认规则为准）。\n'
+            '  它就在「设置 → 预算预警规则」列表底部，同样可编辑（改范围 / 方式 / 阈值）或删除；\n'
+            '  删除后未命中任何规则的任务不再预警，可点「恢复默认规则」找回。\n'
             '· 多条规则同时命中时，优先使用范围更窄的那条。\n'
-            '· 点「＋ 新建规则」直接填表保存；「规则管理」里可查看 / 编辑 / 删除任意规则，\n'
+            '· 在「设置 → 预算预警规则」点「＋ 新建规则」填表保存；列表里可查看 / 编辑 / 删除任意规则，\n'
             '  保存后立即按新规则重算全部直播间并通知扩展重新采集。\n'
             '· 剩余预算 = 调控预算 − 追投消耗。\n'
-            '· 调控支付ROI 预警（独立规则，主界面「ROI 规则」按钮；可建多条，和预算档位规则分开）：\n'
+            '· 调控支付ROI 预警（独立规则，在「设置 → 调控支付ROI规则」里；可建多条，和预算档位规则分开）：\n'
             '  每条规则可设「消耗前提」（调控消耗 > X 元才判这条规则，0/留空=不限制）+ 两种预警条件之一：\n'
             '   ① 调控支付ROI 低于阈值：ROI ≤ 橙 / ≤ 红（需 0 < 红 ≤ 橙）；\n'
             '   ② 调控支付ROI 比上一轮下降：较上一轮（上一次上报）下降 ≥ 橙% / ≥ 红%（需 0 < 橙 < 红）；\n'
             '  任一规则达红色 → 全屏红框＋顶部提醒条；否则达橙色 → 软件内橙色。未命中即不预警。\n'
             '  它和预算档位规则各自独立、互不影响；ROI 取自「投放管理 → 调控」表的「调控支付ROI」列\n'
             '  （没这一列 / 单元格为「—」的任务不判 ROI；上一轮没有该任务数据时不判「下降」规则）。\n'
+            '· 通用设置（「设置 → 通用设置」）：重复提醒间隔（同一批红色任务一直没处理时，每隔多少分钟\n'
+            '  重新提醒一次，最小 0.5 分钟；有新任务变红会立刻提醒）、暂停全部预警（只采集不提醒，\n'
+            '  单个直播间的暂停仍在卡片上单独设置）、预览预警（弹一次示例红色全屏看效果）。\n'
+            '· 版本与更新（「设置 → 版本与更新」）：显示当前软件版本与配套扩展版本；每次启动软件约 2~3 秒后\n'
+            '  自动检测 GitHub 仓库的最新 Release（后台进行，不卡界面；可在该页取消勾选「每次启动软件时自动检测」），\n'
+            '  发现新版本时主界面「预警规则」标题旁会出现「⬆ 发现新版本」提示，并询问是否打开发布页；\n'
+            '  也可点「立即检测更新」随时手动检测，有新版时可点「下载新版本」直接下载 zip 发布包。\n'
             '· 橙色预警仅软件内高亮；红色预警全屏红色光晕提醒，并自动把该直播间浏览器切到\n'
             '  监控的调控计划列表、保持最大化、圈选命中任务（列表最后一列显示触发规则）。\n'
             '· 加预算后（占比/余额回落到红线以下）：下一次上报（≤5 分钟）自动收起全屏提醒，\n'
@@ -5994,15 +6436,14 @@ class App(tk.Tk):
                                    tags=(lvl or 'near',))
             self.tree_rows[iid] = row
         if not rows:
-            self.list_hint.configure(text='未读到调控任务 · 请在每个浏览器保留一个「投放管理 → 调控」列表页标签（详情页不采集）',
+            self.list_hint.configure(text='未读到任务 · 请保留「投放管理→调控」列表页',
                                      fg=ACCENT_D)
         elif hits or orange:
             self.list_hint.configure(
-                text='橙色 %d 条（仅软件内提示） · 红色 %d 条（全屏提醒） · 双击行可跳转'
-                     % (len(orange), len(hits)),
+                text='橙 %d 条（软件内） · 红 %d 条（全屏） · 双击行可跳转' % (len(orange), len(hits)),
                 fg=(ACCENT_D if hits else ORANGE_D))
         elif near:
-            self.list_hint.configure(text='暂无预警 · 以上任务已接近橙色预警线（规则见最后一列）', fg=DIM)
+            self.list_hint.configure(text='暂无预警 · 灰底任务已接近橙色预警线', fg=DIM)
         else:
             self.list_hint.configure(text='全部直播间任务均未达到橙色预警线，预算充足', fg=DIM)
 
@@ -6076,6 +6517,8 @@ class App(tk.Tk):
                     self.test_alert()
                 elif kind == 'auto_update_ext':
                     self.auto_update_extensions()
+                elif kind == 'update_checked':
+                    self.on_update_checked(data)
         except queue.Empty:
             pass
         self.after(200, self.drain)
