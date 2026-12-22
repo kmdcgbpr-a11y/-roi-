@@ -12,6 +12,8 @@
     }
   };
   window.__qcInst = ME;
+  // v1.13.0：旧版助手悬浮面板（已集成到软件内）残留在已打开页面上的宿主节点，重载后顺手清掉
+  try { const _oh = document.getElementById('qf-helper-host'); if (_oh && _oh.parentNode) _oh.parentNode.removeChild(_oh); } catch (_) {}
 
   const T = e => ((e && (e.innerText || e.textContent)) || '').replace(/\u00a0/g, ' ').trim();
   const sleep = ms => new Promise(r => setTimeout(r, ms));

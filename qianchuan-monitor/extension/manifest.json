@@ -1,17 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "千川调控预算监控 - 数据采集（含追投批量助手）",
-  "version": "1.12.0",
-  "description": "千川调控预算监控配套扩展 + 集成「千川追投批量助手 v1.14.0」。监控部分：读取千川调控预算/调控消耗/调控支付ROI、户信息与在投直播间，按 Chrome 个人资料+标签分组识别直播间，每 5 分钟自动刷新采集，支持直播间网址绑定与勾选监控网页。追投助手部分（原同事扩展）：千川页面右下角「追投」悬浮面板与完整工作台——按素材ID批量勾选素材、自动点追投并填数据（绝不点提交）、追投队列、素材搜索、任务记录/保护、账户看板、流速监控（停流/变慢/动作标注/待删素材）；数据只存本机浏览器扩展存储，不上传任何服务器。",
+  "name": "千川调控预算监控 - 数据采集",
+  "version": "1.13.0",
+  "description": "千川调控预算监控配套扩展。① 监控采集：读取千川调控预算 / 调控消耗 / 调控支付ROI、户信息与在投直播间，按 Chrome 个人资料 + 标签分组识别直播间，每 5 分钟自动刷新采集，支持直播间网址绑定与勾选监控网页；② 追投助手页面引擎（集成自同事的「千川追投批量助手 v1.14.0」，无自带界面，全部界面在桌面软件内）：按软件指令只读采集追投任务 / 计划列表、流速监控采样、按素材ID勾选素材（逐个确认真的勾上）、点「追投」并填预算 / ROI / 出价 / 时长 / 任务名（绝不点提交）；数据只发给本机软件 127.0.0.1。",
+  "minimum_chrome_version": "111",
   "permissions": [
     "tabs",
     "tabGroups",
     "windows",
     "alarms",
     "storage",
-    "scripting",
-    "activeTab",
-    "clipboardWrite"
+    "scripting"
   ],
   "host_permissions": [
     "https://qianchuan.jinritemai.com/*",
@@ -59,39 +58,11 @@
       ],
       "js": [
         "assistant/content/core.js",
-        "assistant/content/panel-style.js",
-        "assistant/content/search-select.js",
         "assistant/content/dom.js",
-        "assistant/content/panel.js"
+        "assistant/bridge.js"
       ],
       "run_at": "document_idle",
       "all_frames": false
-    }
-  ],
-  "minimum_chrome_version": "111",
-  "action": {
-    "default_title": "千川追投批量助手（已集成到千川调控预算监控）",
-    "default_popup": "assistant/popup/popup.html",
-    "default_icon": {
-      "16": "icons/icon16.png",
-      "48": "icons/icon48.png",
-      "128": "icons/icon128.png"
-    }
-  },
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "assistant/workbench.html",
-        "assistant/workbench.css",
-        "assistant/workbench.js",
-        "assistant/content/core.js",
-        "assistant/content/search-select.js"
-      ],
-      "matches": [
-        "https://qianchuan.jinritemai.com/*",
-        "http://localhost/*",
-        "http://127.0.0.1/*"
-      ]
     }
   ]
 }

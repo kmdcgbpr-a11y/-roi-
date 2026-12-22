@@ -605,27 +605,29 @@ async function ensureContent(tabId) {
   return false;
 }
 
-/* ── 集成：千川追投批量助手（合并自同事的 v1.14.0 扩展） ────────────
-   面板脚本在 assistant/ 子目录，随本扩展一起加载；以下是软件「🛠 追投助手」入口用的指令，
-   以及扩展重载后给已打开的千川标签补注入助手内容脚本（不影响监控采集）。 */
+/* ── 集成：千川追投助手 · 页面执行桥（同事的引擎，无界面；界面全部在本软件内） ──────────
+   assistant/core.js + dom.js + bridge.js 在千川页面里提供「只读采集 / 流速采样 / 按素材ID勾选 / 追投并填数」；
+   handleCommand('asst_run') 收到软件指令后选目标千川标签（或软件指定的 tab_id）、确保桥已注入，
+   把 {fn,args} 发给页面执行，结果 POST 到软件 /asst。所有勾选 / 追投 / 填数都由用户在软件里点击触发，绝不点提交。 */
+const ASST_URL = 'http://127.0.0.1:8765/asst';
+const ASST_FILES = ['assistant/content/core.js', 'assistant/content/dom.js', 'assistant/bridge.js'];
+const isQcUrl = u => (u || '').indexOf(HOST) !== -1 || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(u || '');
 
 async function ensureAssistant(tabId) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'qf_run', fn: 'ping', args: {} }), 1500, 'qf-ping');
+      if (r && r.ok) return true;
+    } catch (_) {}
+    if (i === 0) await new Promise(r => setTimeout(r, 150));
+  }
   try {
-    const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'qf:status' }), 900, 'qf-status');
-    if (r && r.ok) return true;
-  } catch (_) {}
-  try {
-    await withTimeout(chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['assistant/content/core.js', 'assistant/content/panel-style.js',
-              'assistant/content/search-select.js', 'assistant/content/dom.js',
-              'assistant/content/panel.js']
-    }), 20000, 'inject-assistant');
+    await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: ASST_FILES }), 20000, 'inject-assistant');
   } catch (_) { return false; }
   for (let i = 0; i < 5; i++) {
     await new Promise(r => setTimeout(r, 300));
     try {
-      const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'qf:status' }), 900, 'qf-status2');
+      const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'qf_run', fn: 'ping', args: {} }), 1500, 'qf-ping2');
       if (r && r.ok) return true;
     } catch (_) {}
   }
@@ -636,74 +638,41 @@ function ensureAssistantSoon(tabId) {
   if (!tabId) return;
   try {
     chrome.tabs.get(tabId, t => {
-      if (chrome.runtime.lastError || !t || t.status !== 'complete') return;
-      const u = t.url || '';
-      if (u.indexOf(HOST) === -1 && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(u)) return;
+      if (chrome.runtime.lastError || !t || t.status !== 'complete' || !isQcUrl(t.url)) return;
       ensureAssistant(tabId).catch(() => {});
     });
   } catch (_) {}
 }
 
-async function handleAssistantOpen(cmd) {
-  let url = '';
-  try { url = chrome.runtime.getURL('assistant/workbench.html'); } catch (_) {}
-  if (!url) {
-    postAck({ seq: cmd.seq, ok: false, action: 'assistant_open', name: cmd.name || '', reason: 'no-url' });
-    return;
-  }
-  let tabs = [];
-  try { tabs = await chrome.tabs.query({}); } catch (_) {}
-  let tab = tabs.find(x => (x.url || '').indexOf(url) === 0) || null;
-  let created = false;
-  if (tab) {
-    try { await chrome.tabs.update(tab.id, { active: true }); } catch (_) {}
-  } else {
-    try { tab = await chrome.tabs.create({ url, active: true }); created = true; }
-    catch (e) {
-      postAck({ seq: cmd.seq, ok: false, action: 'assistant_open', name: cmd.name || '', reason: 'create-failed' });
-      return;
+async function runAsstRun(cmd) {
+  const out = { reqId: cmd.reqId, fn: cmd.fn, ok: false, ts: Date.now(), name: cmd.name || '' };
+  try {
+    const bid = await idReady;
+    out.browserId = bid;
+    let tabs = [];
+    try { tabs = await chrome.tabs.query({}); } catch (_) {}
+    const qc = tabs.filter(t => isQcUrl(t.url));
+    let t = null;
+    if (cmd.tab_id != null) t = qc.find(x => x.id === cmd.tab_id) || null;
+    if (!t) t = qc.find(x => x.active) || null;
+    if (!t && qc.length) t = qc[0];
+    if (!t) { out.error = 'no-qianchuan-tab'; }
+    else {
+      out.tab_id = t.id;
+      out.title = String(t.title || '').slice(0, 80);
+      out.url = String(t.url || '').slice(0, 300);
+      const okA = await ensureAssistant(t.id);
+      if (!okA) out.error = 'assistant-not-ready';
+      else {
+        const res = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'qf_run', fn: cmd.fn, args: cmd.args || {} }), cmd.max_ms || 180000, 'asst_run:' + cmd.fn);
+        if (res && res.ok) { out.ok = true; out.result = res.result; }
+        else out.error = (res && res.error) || 'run-failed';
+      }
     }
-  }
-  let fw = { focused: false, state: '' };
-  try { if (tab && tab.windowId != null) fw = await focusWindow(tab.windowId, false); } catch (_) {}
-  postAck({ seq: cmd.seq, ok: true, action: 'assistant_open', created, focused: !!fw.focused,
-            tab_id: tab && tab.id, name: cmd.name || '' });
-}
-
-async function handleAssistantToggle(cmd) {
-  let tabs = [];
-  try { tabs = await chrome.tabs.query({}); } catch (_) {}
-  const isQc = t => {
-    const u = (t && t.url) || '';
-    return u.indexOf(HOST) !== -1 || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(u);
-  };
-  const qc = tabs.filter(isQc);
-  let t = qc.find(x => x.active) || null;
-  if (!t && qc.length) {
-    t = qc[0];
-    try { await chrome.tabs.update(t.id, { active: true }); } catch (_) {}
-  }
-  if (!t) {
-    postAck({ seq: cmd.seq, ok: false, action: 'assistant_toggle', focused: false,
-              name: cmd.name || '', reason: 'no-qianchuan-tab' });
-    return;
-  }
-  let okA = false;
-  try { okA = await ensureAssistant(t.id); } catch (_) {}
-  let res = null;
-  if (okA) {
-    try { res = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'qf:toggle' }), 4000, 'qf-toggle'); } catch (_) {}
-  }
-  let fw = { focused: false, state: '' };
-  try { fw = await focusWindow(t.windowId, false); } catch (_) {}
-  if (res && res.ok) {
-    postAck({ seq: cmd.seq, ok: true, action: 'assistant_toggle', focused: !!fw.focused,
-              minimized: !!res.minimized, tab_id: t.id, name: cmd.name || '',
-              title: String(t.title || '').slice(0, 80) });
-  } else {
-    postAck({ seq: cmd.seq, ok: false, action: 'assistant_toggle', focused: !!fw.focused,
-              tab_id: t.id, name: cmd.name || '', reason: 'assistant-not-ready' });
-  }
+  } catch (e) { out.error = String((e && e.message) || e).slice(0, 200); }
+  try {
+    await fetch(ASST_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(out) });
+  } catch (_) {}
 }
 
 async function sendToTab(tabId, msg) {
@@ -930,9 +899,8 @@ async function handleCommand(cmd) {
     return;
   }
   if (cmd.action === 'open') { await handleOpen(cmd); return; }
-  // 软件「🛠 追投助手」：打开追投工作台 / 打开或收起页面追投面板（集成自同事的千川追投批量助手）
-  if (cmd.action === 'assistant_open') { await handleAssistantOpen(cmd); return; }
-  if (cmd.action === 'assistant_toggle') { await handleAssistantToggle(cmd); return; }
+  // 软件「🛠 追投助手」页面指令：采集 / 流速采样 / 勾选素材 / 追投并填数（异步执行，结果 POST 到软件 /asst）
+  if (cmd.action === 'asst_run') { runAsstRun(cmd).catch(() => {}); return; }
   // 直播间设置 → 点某个被标记的监控网页：切到那个标签并把它所在窗口置前（不刷新、不改动页面）
   if (cmd.action === 'activate') {
     let t = null;
@@ -1145,31 +1113,5 @@ chrome.tabs.onUpdated.addListener((id, info, tab) => {
     if (Date.now() < suppressAutoUntil) return;   // 本轮定时 F5 刷新引起的加载完成，不重复触发采集
     clearTimeout(debounce);
     debounce = setTimeout(() => collectAll(), 3000);
-  }
-});
-
-/* ── 集成：千川追投批量助手 v1.14.0（原扩展 background.js）──────────
-   首次安装时初始化助手自己的存储（qf_state_v1，与监控数据互不影响）；
-   接收弹窗 / 面板消息并转发为「新开工作台标签页」。不发起任何网络请求。 */
-var STORE_KEY = 'qf_state_v1';
-
-chrome.runtime.onInstalled.addListener(function () {
-  chrome.storage.local.get(STORE_KEY, function (res) {
-    if (!res || !res[STORE_KEY]) {
-      var init = {};
-      init[STORE_KEY] = { rev: 0, records: {}, order: [], selectedPlanIds: [], lastScan: null, materialAudit: null, logs: [], settings: {} };
-      chrome.storage.local.set(init);
-    }
-  });
-});
-
-chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
-  if (msg && msg.type === 'qf:openTab' && msg.url) {
-    try {
-      chrome.tabs.create({ url: msg.url }, function (tab) { sendResponse({ ok: true, tabId: tab && tab.id }); });
-      return true;
-    } catch (e) {
-      sendResponse({ ok: false, error: String(e) });
-    }
   }
 });

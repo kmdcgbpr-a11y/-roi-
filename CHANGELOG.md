@@ -2,6 +2,39 @@
 
 每次升级版本都会同步更新本仓库的源码、发布包并更新本日志；软件启动时会自动检测本仓库最新 **Release** 判断是否有新版本。
 
+## v1.13.0（2026-12-22）
+
+> 本版按需求改为「**解读同事插件功能 → 搬进软件内部**」：不再只是把两个扩展绑在一起。扩展只保留两套程序都需要的页面读写 / 操作引擎（无任何自己的界面）；**计划监控系统与助手全部管理界面都显示在软件里**。
+
+### 扩展精简为无界面页面引擎（1.13.0）
+- 删除同事扩展自带的界面与资源：`panel.js`（悬浮面板 / 五页签）、`panel-style.js`、`search-select.js`、`popup/`（工具栏弹窗）、`workbench.*`（工作台网页）及清单里的 `action` / `web_accessible_resources`；扩展名恢复为「千川调控预算监控 - 数据采集」，权限收回到监控所需（`tabs / tabGroups / windows / alarms / storage / scripting`）。
+- 保留/新增两套程序共用的页面能力：
+  - `assistant/content/core.js`、`assistant/content/dom.js`、`assistant/content/page-hook.js`（同事原引擎：表格/素材解析、素材浮层读取、按素材ID逐个勾选并确认真的勾上、追投弹窗填数、只读接口旁路兜底）；
+  - 新写 `assistant/bridge.js`：只监听软件指令 `qf_run`，调用 `QFDom / QFCore` 返回 JSON（剥离 DOM 引用），不产生任何界面；
+  - `background.js` 新增 `asst_run` 指令：按目标浏览器选千川标签（或指定 `tab_id`），确保桥已注入（`core.js → dom.js → bridge.js`，旧标签自动补注入），把 `{fn,args}` 发给页面并把结果 POST 到软件 `/asst`；
+  - 升级时自动清掉页面上残留的旧版助手悬浮面板宿主 `#qf-helper-host`。
+- 支持的软件指令 `fn`：`ping` / `scanPage`（采集任务列表记录）/ `scanWithMaterials`（采集并逐行悬停读素材ID）/ `monitorSample`（流速监控采样）/ `checkMaterials`（按素材ID勾选素材）/ `invest`（先勾素材 → 点追投 → 填数，绝不点提交）/ `scanCheckedPlans` / `pageInfo`。
+
+### 软件内新增「追投助手中心」（`assistant_app.py`，主界面顶部「🛠 追投助手」）
+- **数据保存在本软件** `last_state.json` 的 `assistant` 节点（记录 / 监控计划与采样点 / 队列 / 日志 / 设置），不再存在浏览器扩展 storage 里；`/asst` 路由接收扩展回传结果，主界面 tick 驱动自动采样。
+- **① 计划监控**（同事流速监控完整移植并用 JS 结果逐项对拍）：`monitorConfig / monitorNum / monitorStatusKind / monitorFlow / monitorPeak / monitorJudge / monitorSpeedText / monitorRemainMin / monitorAutoMarks / monitorMarkOutcome` 等；
+  - 自动采样：目标浏览器的在线千川标签只读当前列表页（`Dom.scanPage + Core.monitorReadings`），按采样间隔（默认 300s）写采样点 `[时间, 累计消耗, 展示, 点击]`，保留 `keepMin` 分钟、最多 240 点；
+  - 判定：新计划宽限（`graceMin`）、预算跑完（≥98%）、停流（近 `deadMin` 分钟消耗没涨 / 消耗为 0）、变慢（近 `windowMin` 分钟流速低于峰速 `slowRatio` 且上一窗口也低）、迟滞恢复（`recoverRatio`）、低量门槛（`minPeak` 只判停流）、已暂停 / 审核中 / 已结束不判异常；
+  - 异常（新进入停流 / 变慢且不在冷却期、未忽略）写运行日志并在计划监控页显示；状态卡（全部 / 停流 / 变慢 / 观察中 / 正常 / 预算跑完等）点击筛选，停流红底、变慢橙底、观察中蓝底、正常绿底，异常置顶；
+  - 动作标注：采样自动比对出价 / ROI / 预算变化记标注；可手动「标注动作」（加出价 / 降出价 / 降ROI / 提ROI / 加预算 / 降预算 / 换素材 / 重建计划 / 其他 + 备注），备注列实时显示最近动作与「动作后有没有重新消耗」结果；
+  - 操作：立即采样、重建并加入追投队列、忽略 / 恢复、标记待删 / 取消、导出 CSV、清空监控。
+- **② 任务记录**：采集当前页（同账户同名任务只记一次，只收新增）；新记录缺素材ID 时自动请求 `scanWithMaterials` 逐行悬停读取；支持搜索筛选、读取缺失 / 选中素材ID、按素材ID勾选素材（页面操作）、加入追投队列（控成本ROI / 控成本出价 / 放量）、保护 / 解除、删除。
+- **③ 素材搜索**：粘贴多个素材ID，任一命中或交集反查任务记录。
+- **④ 追投队列**：待执行 / 执行中 / 已填写（未提交）/ 失败；执行时下发 `invest`（先按素材ID勾选素材并核对全部生效 → 才点「追投」→ 填预算 / ROI / 出价 / 时长 / 任务名；素材勾选未全部生效会停在当前页不点追投；**任何情况下不点提交**）。
+- **⑤ 运行日志 / ⑥ 设置**：采样间隔、统计窗口、变慢阈值、停流分钟、新计划宽限、数据保留、告警冷却、恢复比例、低量门槛、启用监控、自动读素材ID、取消非目标已勾选、任务名模板；修改保存立即生效。
+- 使用说明 `使用说明.txt`、README、内置帮助同步更新；打包脚本整目录复制 `extension/`（现约 0.3 MB 引擎文件）。
+
+### 验证
+- 纯逻辑：Python `monitorConfig / monitorNum / monitorFlow / monitorPeak / monitorJudge / monitorAutoMarks / monitorMarkOutcome / monitorBuildInvestPlan / buildTaskName / remain / duration / speedText / born / rank` 与同事 `core.js` 在 Node 下生成的输出逐项对拍通过；
+- 单元：状态 normalization、同名不重复记录、素材合并、素材搜索（任一 / 交集）、追投队列去重与填写单、采样状态机与告警 / 静音；
+- UI 冒烟：追投助手中心 6 页签、采样回传、记录采集 + 自动读素材、搜索、勾选素材指令、队列执行与 filled 回执、设置保存、CSV 导出、快照持久化、4 页截图检查；
+- 真实 Chrome 159（Extensions.loadUnpacked）：SW 启动、页面无助手悬浮界面（`#qf-helper-host` 不再注入）、MAIN world page-hook 仍运行、`asst_run` 的 monitorSample（读到 5 行 / 消耗列）/ scanPage（5 条记录带素材ID）/ checkMaterials（页面审计）均经 `/asst` 回传通过。
+
 ## v1.12.0（2026-12-22）
 
 - 软件版本 **1.12.0**，配套 Chrome 扩展 **1.12.0**（扩展名变为「千川调控预算监控 - 数据采集（含追投批量助手）」）。

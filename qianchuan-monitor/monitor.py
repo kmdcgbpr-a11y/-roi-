@@ -24,6 +24,8 @@ from urllib.parse import urlparse, parse_qs, unquote
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
+import assistant_app   # 追投助手中心（同事的千川追投批量助手已集成到软件内）
+
 try:
     import ctypes
     import ctypes.wintypes as wt
@@ -149,6 +151,9 @@ store = {
     'ext_reload_seq': {},  # browser_id -> 最近一次「自动更新扩展」下发的重载指令 seq
     'last_auto_warn': 0,  # 自动切换未确认提示的最近一次时间
     'deleted': [],       # 已删除的账号记录（忽略其上报；可在「＋ 添加账号」里恢复）
+    'assistant': assistant_app.default_state(),   # 追投助手中心：计划监控 / 任务记录 / 素材搜索 / 追投队列 / 日志 / 设置
+    'asst_pending': {},  # 已发出、等待扩展页面桥回传的指令（运行时）
+    'asst_seq': 0,
 }
 lock = threading.Lock()
 ui_queue = queue.Queue()
@@ -161,7 +166,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.12.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.13.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -177,7 +182,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.12.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.13.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -784,6 +789,7 @@ def load_snapshot():
             dl = data.get('deleted')
             if isinstance(dl, list):
                 store['deleted'] = [dict(d) for d in dl if isinstance(d, dict)][-100:]
+            store['assistant'] = assistant_app.normalize_state(data.get('assistant'))
             rebuild_aggregates()
     except Exception:
         pass
@@ -836,6 +842,7 @@ def save_snapshot():
                 })
             deleted = [dict(d) for d in (store.get('deleted') or [])][-100:]
             data = {'monitors': items, 'deleted': deleted, 'ts': time.time(),
+                    'assistant': assistant_app.export_state(store.get('assistant')),
                     'config': {'warn_orange': store['warn_orange'],
                                'warn_red': store['warn_red'],
                                'dedup_min': store['dedup_min'],
@@ -3654,6 +3661,30 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {}
             try:
                 process_hello(payload)
+            except Exception:
+                pass
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+        if self.path == '/asst':
+            # 追投助手页面桥的执行结果回传（扩展后台 POST）：{reqId, ok, result|error, ...}
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(n).decode('utf-8') or '{}')
+            except Exception:
+                payload = {}
+            try:
+                rid = str(payload.get('reqId') or '')
+                with lock:
+                    inbox = store.setdefault('asst_inbox', {})
+                    inbox[rid] = {'ts': time.time(), 'ok': bool(payload.get('ok'))}
+                    if len(inbox) > 60:
+                        for k in list(inbox.keys())[:-60]:
+                            inbox.pop(k, None)
+                ui_queue.put(('asst_result', payload))
             except Exception:
                 pass
             self.send_response(200)
@@ -7049,9 +7080,9 @@ class App(tk.Tk):
         return cmd
 
     def open_assistant_dialog(self):
-        """顶部「🛠 追投助手」：打开已集成的千川追投批量助手入口（按浏览器选择 完整工作台 / 页面追投面板）。"""
+        """顶部「🛠 追投助手」：打开软件内的追投助手中心（计划监控 / 任务记录 / 素材搜索 / 追投队列 / 日志 / 设置）。"""
         try:
-            AssistantWindow(self, self)
+            assistant_app.open_center(self, sys.modules[__name__])
         except Exception:
             write_crash_log('open_assistant_dialog:\n' + traceback.format_exc())
 
@@ -7342,11 +7373,16 @@ class App(tk.Tk):
             '  相同直播间调控页都会列出来，按来源浏览器分组，标记「已标记调控监控页 / 候选」「标签 #号」「已勾选 / 未勾选」；点「跳转」或点网页标题\n'
             '  = 切到那个浏览器里那张网页并置前（不刷新、不改动）；③ 勾选监控网页 —— 扩展只刷新、采集、改动已勾选的网页（取消勾选后该网页不再 F5、\n'
             '  不自动切「今天 / 调控中」、不圈选、不采集）；同网址多开时可只勾其中几张；全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
-            '· 追投助手（顶部「🛠 追投助手」；已集成同事的「千川追投批量助手 v1.14.0」，不用再单独装扩展）：\n'
-            '  窗口里按直播间列出各自浏览器，点「完整工作台」= 在该浏览器新开 / 切到追投工作台（账户看板 / 任务记录 / 素材搜索 /\n'
-            '  追投队列 / 流速监控 / 日志 / 设置 / 数据备份）；点「页面追投面板」= 在该浏览器当前千川页打开 / 收起右下角「追投」\n'
-            '  悬浮面板（也可以直接点千川页面右下角「追投」小球，或点浏览器工具栏的扩展图标）。助手按素材ID勾选素材、帮点追投并\n'
-            '  填预算 / ROI / 出价 / 时长 / 任务名，但绝不点提交；数据只存在各自浏览器的扩展里，不上传任何服务器。\n'
+            '· 追投助手（顶部「🛠 追投助手」；已把同事的「千川追投批量助手 v1.14.0」的功能集成到本软件内部）：\n'
+            '  浏览器扩展只保留两套程序共用的页面引擎（没有悬浮面板 / 工作台网页 / 工具栏弹窗），界面与数据全部在软件里：\n'
+            '  ① 计划监控：只读当前千川「追投任务 / 追投计划」列表页的消耗列，按设定间隔采样，算每条计划流速（元/时）与峰速，\n'
+            '     判定 停流 / 变慢 / 观察中 / 正常 / 预算跑完 / 已暂停 / 审核中 / 已结束，全部显示在软件内（点状态卡筛选）；\n'
+            '     采样时自动比对出价 / ROI / 预算变化记动作标注，也可手动「标注动作」并显示动作后有没有重新消耗；\n'
+            '     异常可「重建并加入追投队列」、忽略 / 恢复、标记待删、导出 CSV；\n'
+            '  ② 任务记录：采集当前千川任务列表（同一账户同名任务只记一次），逐行悬停素材列读素材ID，按素材ID勾选素材；\n'
+            '  ③ 素材搜索：按素材ID反查任务（任一命中 / 交集）；④ 追投队列：控成本·ROI / 控成本·出价 / 放量，执行时自动勾素材、\n'
+            '     点「追投」并填预算 / ROI / 出价 / 时长 / 任务名（绝不点提交，核对后自己提交）；⑤ 运行日志 / 设置（监控规则、任务名模板）；\n'
+            '  所有数据保存在本软件 last_state.json（不再存浏览器扩展里），不上传任何服务器。\n'
             '【⚙ 设置（所有规则设置归类在这里：主界面「预警规则」卡片 → 右侧「⚙ 设置」按钮）】\n'
             '· 设置窗口左侧分 7 类：① 预算预警规则  ② 调控支付ROI规则  ③ 流速推荐重建  ④ 预警效果  ⑤ 音效设置  ⑥ 通用设置  ⑦ 版本与更新；\n'
             '  主界面「预警规则」卡片始终显示当前生效的全部规则摘要，改完立即生效。\n'
@@ -8476,12 +8512,21 @@ class App(tk.Tk):
                     self.auto_update_extensions()
                 elif kind == 'update_checked':
                     self.on_update_checked(data)
+                elif kind == 'asst_result':
+                    try:
+                        assistant_app.handle_asst_result(self, data, sys.modules[__name__])
+                    except Exception:
+                        write_crash_log('handle_asst_result:\n' + traceback.format_exc())
         except queue.Empty:
             pass
         self.after(200, self.drain)
 
     def tick(self):
         self.refresh()
+        try:
+            assistant_app.auto_tick(self, sys.modules[__name__])
+        except Exception:
+            write_crash_log('auto_tick:\n' + traceback.format_exc())
         self.after(5000, self.tick)
 
     def quit_app(self):
