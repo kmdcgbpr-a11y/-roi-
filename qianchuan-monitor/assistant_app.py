@@ -52,8 +52,14 @@ def default_state():
         'monitor': {'plans': {}, 'byAcc': {}},
         'queue': [], 'logs': [],
         'lastScan': None, 'lastSampleAt': 0, 'lastSampleErr': '', 'lastSampleErrAt': 0,
+        'lastCycleAt': 0, 'lastRefreshAt': 0, 'cyclePending': False, 'cyclePendingAt': 0,
+        'sampleTab': {},
         'seq': 0,
     }
+
+
+def number_float(v, d=0.0):
+    return _numf(v, d)
 
 
 def _numf(v, d=0.0):
@@ -508,6 +514,7 @@ def _normalize_plan(p):
         'lastCost': _numf(p.get('lastCost'), pts[-1][1] if pts else 0.0),
         'lastBid': nulln(p.get('lastBid')), 'lastRoi': nulln(p.get('lastRoi')), 'lastRoi1h': nulln(p.get('lastRoi1h')),
         'actRoi': nulln(p.get('actRoi')), 'actRoi1h': nulln(p.get('actRoi1h')),
+        'gone': bool(p.get('gone')), 'goneAt': int(_numf(p.get('goneAt'), 0)),
         'delPlan': bool(p.get('delPlan')), 'marks': _norm_marks(p.get('marks')),
     }
 
@@ -551,6 +558,12 @@ def normalize_state(raw):
     for key in ('lastSampleAt', 'lastSampleErrAt'):
         st[key] = int(_numf(raw.get(key), 0))
     st['lastSampleErr'] = str(raw.get('lastSampleErr') or '')
+    for key in ('lastCycleAt', 'lastRefreshAt', 'cyclePendingAt'):
+        st[key] = int(_numf(raw.get(key), 0))
+    st['cyclePending'] = bool(raw.get('cyclePending'))
+    spt = raw.get('sampleTab') if isinstance(raw.get('sampleTab'), dict) else {}
+    st['sampleTab'] = {str(k): int(_numf(v, 0)) for k, v in spt.items()
+                       if isinstance(v, (int, float)) and int(_numf(v, 0)) > 0}
     st['seq'] = int(_numf(raw.get('seq'), 0))
     return st
 
@@ -912,6 +925,7 @@ def apply_monitor_sample(m, res, browser_id='', now_ms=None):
         plans = st['monitor']['plans']
         alerted = []
         auto_marked = []
+        resumed = []
         seen = set()
         for row in rows:
             if not isinstance(row, dict):
@@ -926,6 +940,11 @@ def apply_monitor_sample(m, res, browser_id='', now_ms=None):
             if not p:
                 p = _normalize_plan({'k': key, 'id': pid, 'name': name, 'accountKey': ak, 'accountName': an,
                                      'browserId': browser_id, 'firstAt': now, 'pts': [], 'st': 'pending', 'stAt': now})
+            if p.get('gone'):
+                # 之前消失被判暂停的计划又出现在列表里：恢复监控
+                p['gone'] = False
+                p['goneAt'] = 0
+                resumed.append({'key': key, 'name': p.get('name') or name})
             p['name'] = name or p.get('name') or ''
             p['id'] = pid or p.get('id') or ''
             p['accountKey'] = ak
@@ -983,19 +1002,45 @@ def apply_monitor_sample(m, res, browser_id='', now_ms=None):
                 p['alertAt'] = now
                 alerted.append({'key': key, 'name': p['name'], 'st': j['st'], 'note': j['note']})
             plans[key] = p
-        # 清理 12 小时没再出现的 / 超过 300 条的最旧计划
+        # 每次采样自动记录「已消失计划」：上一轮还在、这次列表里没有了 → 判定为已暂停，不再监控 / 不再告警
+        gone_new = []
+        for k, p in list(plans.items()):
+            if p.get('gone'):
+                continue
+            if str(p.get('browserId') or '') != str(browser_id or ''):
+                continue
+            if str(p.get('accountKey') or 'unknown') != ak:
+                continue
+            if k in seen or not (p.get('lastAt') or 0):
+                continue
+            p['gone'] = True
+            p['goneAt'] = now
+            p['st'] = 'paused'
+            p['stAt'] = now
+            p['speed'] = 0.0
+            p['note'] = '本次采样未在列表中出现（已消失）→ 判定为已暂停，不再监控'
+            gone_new.append({'key': k, 'name': p.get('name') or p.get('id') or ''})
+        # 清理：未消失计划 12 小时没再出现才清；已消失计划作为记录保留（最多 120 条）
         for k in list(plans.keys()):
+            if plans[k].get('gone'):
+                continue
             if (plans[k].get('lastAt') or 0) < now - 12 * 3600 * 1000:
                 plans.pop(k, None)
+        gone_ids = [k for k, p in plans.items() if p.get('gone')]
+        if len(gone_ids) > 120:
+            gone_ids.sort(key=lambda k: plans[k].get('goneAt') or plans[k].get('lastAt') or 0)
+            for k in gone_ids[:len(gone_ids) - 120]:
+                plans.pop(k, None)
         if len(plans) > 300:
-            ks = sorted(plans.keys(), key=lambda k: plans[k].get('lastAt') or 0)
+            ks = sorted(plans.keys(), key=lambda k: (1 if plans[k].get('gone') else 0, plans[k].get('lastAt') or 0))
             for k in ks[:len(plans) - 300]:
                 plans.pop(k, None)
         st['monitor']['byAcc'][ak] = {'at': now, 'name': an, 'count': len(rows), 'cols': res.get('col') or {},
                                       'browserId': browser_id}
         st['lastSampleAt'] = now
         st['lastSampleErr'] = ''
-        return {'alerted': alerted, 'auto_marked': auto_marked, 'count': len(rows), 'error': ''}
+        return {'alerted': alerted, 'auto_marked': auto_marked, 'gone': gone_new, 'resumed': resumed,
+                'count': len(rows), 'error': ''}
 
 
 def _summarize_check(audit):
@@ -1037,26 +1082,39 @@ def handle_asst_result(app, payload, m):
     now = _now_ms()
     try:
         if kind == 'monitorSample':
-            if ok and res.get('ok'):
+            cycle = bool(pend.get('cycle'))
+            sample_ok = bool(ok and res.get('ok'))
+            if sample_ok:
                 info = apply_monitor_sample(m, res, bid, now)
                 with m.lock:
-                    _st(m)['lastSampleAt'] = now
+                    st = _st(m)
+                    st['lastSampleAt'] = now
+                    if payload.get('tab_id') is not None:
+                        st['sampleTab'][bid] = int(payload.get('tab_id'))
+                    counts = {'dead': 0, 'slow': 0, 'pending': 0, 'normal': 0}
+                    for pp in st['monitor']['plans'].values():
+                        if not pp.get('gone') and pp.get('st') in counts:
+                            counts[pp['st']] += 1
                 if info.get('alerted'):
                     for a in info['alerted']:
                         _log(m, 'warn', '流速异常（需重建）', '%s：%s' % (a['name'], a['note']))
                 if info.get('auto_marked'):
                     _log(m, 'info', '监控到页面参数变化（自动标注）',
                          '；'.join('%s %s' % (x['name'], x['mk']['text']) for x in info['auto_marked'][:4]))
-                _log(m, 'ok', '流速采样', '读到 %d 条计划；停流 %d、变慢 %d、观察中 %d、正常 %d' % (
-                    info['count'],
-                    sum(1 for p in _st(m)['monitor']['plans'].values() if p['st'] == 'dead'),
-                    sum(1 for p in _st(m)['monitor']['plans'].values() if p['st'] == 'slow'),
-                    sum(1 for p in _st(m)['monitor']['plans'].values() if p['st'] == 'pending'),
-                    sum(1 for p in _st(m)['monitor']['plans'].values() if p['st'] == 'normal')))
+                if info.get('gone'):
+                    _log(m, 'warn', '计划已消失 → 判定已暂停，不再监控',
+                         '、'.join(x['name'] for x in info['gone'][:8]) + ((' 等 %d 个' % len(info['gone'])) if len(info['gone']) > 8 else ''))
+                if info.get('resumed'):
+                    _log(m, 'info', '已消失计划重新出现 → 恢复监控',
+                         '、'.join(x['name'] for x in info['resumed'][:8]))
+                _log(m, 'ok', '流速采样', '读到 %d 条计划；停流 %d、变慢 %d、观察中 %d、正常 %d%s' % (
+                    info['count'], counts['dead'], counts['slow'], counts['pending'], counts['normal'],
+                    ('；已消失判暂停 %d 个' % len(info['gone'])) if info.get('gone') else ''))
                 if win:
                     win.refresh_monitor()
                     if pend.get('manual'):
-                        win.set_status('采样完成：读到 %d 条计划（%s）' % (info['count'], (res.get('page') or {}).get('title') or '当前页'))
+                        win.set_status('采样完成：读到 %d 条计划（%s）' % (
+                            info['count'], (res.get('page') or {}).get('title') or (payload.get('title') or '追投列表页')))
             else:
                 e = (res or {}).get('error') if isinstance(res, dict) else ''
                 msg = err or e or '采样失败'
@@ -1065,13 +1123,17 @@ def handle_asst_result(app, payload, m):
                 elif msg == 'assistant-not-ready':
                     msg = '页面桥还没就绪，请在千川页面按 F5 后再试'
                 with m.lock:
-                    _st(m)['lastSampleErr'] = msg; _st(m)['lastSampleErrAt'] = now
+                    _st(m)['lastSampleErr'] = msg
+                    _st(m)['lastSampleErrAt'] = now
+                    # 采样失败（如当前停在别的页面时）也尽量不把错误标签记成成功标签
                 if pend.get('manual'):
                     _log(m, 'warn', '流速采样失败', msg)
                 if win:
                     win.refresh_monitor()
                     win.set_status('采样失败：' + msg[:120], warn=True)
             m.save_snapshot()
+            if cycle:
+                _after_cycle_sample(app, m, bid, sample_ok)
             return
 
         if kind == 'scanPage':
@@ -1254,7 +1316,13 @@ def request_monitor_sample(app, m, manual=True, bid=None, label=None):
             if w:
                 w.set_status('没有在线的直播间浏览器（请先打开千川页面并确认扩展在线）', warn=True)
         return None
-    rid, msg = enqueue_run(m, 'monitorSample', {}, browser_id=bid, kind='monitorSample',
+    with m.lock:
+        st = _st(m)
+        tab_id = None if manual else (st.get('sampleTab') or {}).get(bid)
+        if tab_id is not None:
+            tab_id = int(tab_id)
+    call_args = {'prefer_active': True} if manual else {}
+    rid, msg = enqueue_run(m, 'monitorSample', call_args, browser_id=bid, tab_id=tab_id, kind='monitorSample',
                            meta={'label': label or ''}, manual=manual, max_ms=30000)
     if rid is None:
         if manual:
@@ -1265,9 +1333,8 @@ def request_monitor_sample(app, m, manual=True, bid=None, label=None):
         return None
     w = _win(app)
     if w and manual:
-        w.set_status('已请求采样当前千川列表页…（%s）' % (label or '浏览器'))
+        w.set_status('已请求采样千川追投列表页…（后台读取，不切换当前页面；%s）' % (label or '浏览器'))
     return rid
-
 
 def request_scan_page(app, m, manual=True, browser_id=None):
     bid = browser_id or pick_browser(m)
@@ -1285,7 +1352,7 @@ def request_scan_page(app, m, manual=True, browser_id=None):
 
 
 def _run_materials(m, targets, bid, kind='scanMaterials', max_ms=120000):
-    rid, msg = enqueue_run(m, 'scanWithMaterials', {'settings': {}, 'targets': targets, 'timeout': 3200},
+    rid, msg = enqueue_run(m, 'scanWithMaterials', {'settings': {}, 'targets': targets, 'timeout': 1400, 'apiMs': 120},
                            browser_id=bid, kind=kind, manual=True, max_ms=max_ms)
     if rid is None:
         _log(m, 'warn', '读取素材ID未发送', msg)
@@ -1409,53 +1476,98 @@ def request_add_queue(app, m, rec_id, mode='cost', optimize='auto'):
     return q
 
 
-def auto_tick(app, m):
-    """由主界面 tick 定时调用：到间隔且监控开启 → 让目标浏览器的扩展采一次当前千川列表页。"""
+def _after_cycle_sample(app, m, bid, sample_ok):
+    """5 分钟联动周期的第二步：采样完成（或失败）后，才触发原本的「刷新调控页并采集」。"""
+    with m.lock:
+        st = _st(m)
+        st['cyclePending'] = False
+        st['lastRefreshAt'] = time.time()
     try:
+        m.request_report(refresh=True)
+    except Exception:
+        pass
+    _log(m, 'info', '5 分钟联动：%s → 触发刷新调控页' % ('采样完成' if sample_ok else '采样未成功，仍按原节奏'),
+         '采样期间不刷新网页；采样完成后再由原 5 分钟刷新逻辑 F5 调控页并采集')
+
+
+def auto_tick(app, m):
+    """主界面每 1 秒调用一次：每 5 分钟（intervalSec，默认 300）一个联动周期 —
+       先让目标浏览器在后台只读采样追投任务/计划列表页（不切标签、不刷新）；
+       采样完成后（_after_cycle_sample）再触发原本的 5 分钟刷新一次调控页并采集。
+       监控关闭时仍按 5 分钟刷新调控页。"""
+    try:
+        now = time.time()
         with m.lock:
             st = m.store.get('assistant')
             if not isinstance(st, dict) or 'settings' not in st:
                 return
             cfg = mon_config(st['settings'].get('monitor'))
-            if not cfg.get('enabled', True):
-                return
+            interval = max(20.0, number_float(cfg.get('intervalSec'), 300.0))
             if not m.store.get('monitors'):
                 return
-            now = time.time()
             pend = m.store.get('asst_pending') or {}
-            if any(p.get('kind') == 'monitorSample' and now - p.get('ts', 0) < 240 for p in pend.values()):
+            if any(p.get('kind') == 'monitorSample' and now - p.get('ts', 0) < 120 for p in pend.values()):
                 return
-            last = float(st.get('lastAutoAt') or 0)
-            if now - last < cfg['intervalSec']:
+            if st.get('cyclePending'):
+                ts = number_float(st.get('cyclePendingAt'), 0) / 1000.0
+                if now - ts < 45:
+                    return
+                st['cyclePending'] = False
+            last = number_float(st.get('lastCycleAt'), 0) or number_float(st.get('lastAutoAt'), 0)
+            if now - last < interval:
                 return
+            st['lastCycleAt'] = now
+            st['lastAutoAt'] = now  # 兼容旧字段
+            enable = bool(cfg.get('enabled', True))
+            if enable:
+                st['cyclePending'] = True
+                st['cyclePendingAt'] = int(now * 1000)
             want = str(st['settings'].get('target_browser_id') or '')
-            bid = ''; label = ''
-            online = []
+            bids = []
+            labels = {}
             for _k, mon in m.store.get('monitors', {}).items():
                 b = str(mon.get('browser_id') or '')
                 if b and m.mon_is_online(mon):
-                    online.append(b)
+                    if b not in bids:
+                        bids.append(b)
                     try:
-                        lbl = m.mon_display(mon) or ''
+                        labels.setdefault(b, m.mon_display(mon) or '')
                     except Exception:
-                        lbl = ''
-                    if not label:
-                        label = lbl
-                    if b == want:
-                        bid = b; label = lbl
-                        break
-            if not bid:
-                if not online:
-                    return
-                bid = online[0]
-            st['lastAutoAt'] = now
-        request_monitor_sample(app, m, manual=False, bid=bid, label=label)
+                        pass
+            bid = want if want in bids else (bids[0] if bids else '')
+            tab_id = (st.get('sampleTab') or {}).get(bid) if bid else None
+            if tab_id is not None:
+                tab_id = int(tab_id)
+            if not enable:
+                st['cyclePending'] = False
+        if not bid:
+            with m.lock:
+                _st(m)['cyclePending'] = False
+            return
+        if not enable:
+            # 计划监控关闭：依然每 5 分钟刷新一次调控页（原行为）
+            try:
+                m.request_report(refresh=True)
+            except Exception:
+                pass
+            with m.lock:
+                _st(m)['lastRefreshAt'] = now
+            return
+        rid, msg = enqueue_run(m, 'monitorSample', {}, browser_id=bid, tab_id=tab_id, kind='monitorSample',
+                               meta={'label': labels.get(bid, ''), 'cycle': True}, manual=False, max_ms=30000)
+        if rid is None:
+            with m.lock:
+                _st(m)['cyclePending'] = False
+            _log(m, 'warn', '计划监控采样未发送', msg)
+            try:
+                m.request_report(refresh=True)
+            except Exception:
+                pass
     except Exception:
         try:
             m.write_crash_log('assistant auto_tick:\n' + traceback.format_exc())
         except Exception:
             pass
-
 
 def export_monitor_csv(st, path):
     rows = sorted(st['monitor']['plans'].values(), key=lambda p: (0 if not (p.get('muted') or p.get('replacedBy')) else 9, mon_rank(p.get('st'))))
@@ -1463,7 +1575,7 @@ def export_monitor_csv(st, path):
         w = csv.writer(f)
         w.writerow(['状态', '计划名称', '计划ID', '账户', '流速(元/时)', '峰速(元/时)', '近%s分涨(元)' % 'N', '预算', '出价', 'ROI目标', '实际ROI', '备注'])
         for p in rows:
-            w.writerow([mon_status_label(p.get('st')), p.get('name'), p.get('id'), p.get('accountName'),
+            w.writerow([('已暂停(消失)' if p.get('gone') else mon_status_label(p.get('st'))), p.get('name'), p.get('id'), p.get('accountName'),
                         mon_speed_text(p.get('speed')), mon_speed_text(p.get('peak')), '%.2f' % _numf(p.get('lastDelta'), 0),
                         p.get('budget') or '', p.get('lastBid') if p.get('lastBid') is not None else '',
                         p.get('lastRoi') if p.get('lastRoi') is not None else (p.get('lastRoi1h') if p.get('lastRoi1h') is not None else ''),
@@ -1669,7 +1781,7 @@ class AssistantCenterWindow(tk.Toplevel):
         top.pack(fill='x', padx=10, pady=(10, 4))
         self.mon_cards = {}
         for key, label in (('all', '全部'), ('dead', '停流'), ('slow', '变慢'), ('pending', '观察中'),
-                           ('normal', '正常'), ('budget', '预算跑完/暂停/结束'), ('other', '已忽略/已重建')):
+                           ('normal', '正常'), ('budget', '预算跑完/暂停/结束'), ('gone', '已暂停·消失'), ('other', '已忽略/已重建')):
             lb = tk.Label(top, text=label, font=(m.F_UI, 9, 'bold'), fg=m.TEXT, bg=m.SURFACE2, padx=10, pady=4, cursor='hand2')
             lb.pack(side='left', padx=(0, 6))
             lb.bind('<Button-1>', lambda e, k=key: self.set_mon_filter(k))
@@ -1778,14 +1890,14 @@ class AssistantCenterWindow(tk.Toplevel):
         f = tk.Frame(self.nb, bg=m.SURFACE)
         self.nb.add(f, text=' 设置 ')
         tk.Label(f, text='计划监控（流速监控）规则', font=(m.F_UI, 11, 'bold'), fg=m.TEXT, bg=m.SURFACE).pack(anchor='w', padx=10, pady=(10, 2))
-        tk.Label(f, text='只读当前「追投任务列表 / 追投计划列表」页已显示的消耗列，隔一段时间读一次，用两次累计消耗的差值算流速（元/时）；'
-                         '只读页面已显示的数据，不点按钮、不翻页、不发请求。改完点「保存设置」立即生效。',
+        tk.Label(f, text='只读当前「追投任务列表 / 追投计划列表」页已显示的消耗列（后台读取，不切标签、不刷新网页、不点按钮、不发请求）；'
+                         '每 5 分钟（默认 300 秒）先采样 → 采样完成后再刷新调控页；列表里消失的计划自动记为「已暂停·消失」不再监控。改完点「保存设置」立即生效。',
                  font=(m.F_UI, 8), fg=m.MUTED, bg=m.SURFACE, justify='left', wraplength=1150).pack(anchor='w', padx=10)
         grid = tk.Frame(f, bg=m.SURFACE)
         grid.pack(anchor='w', padx=10, pady=(8, 4))
         self.set_vars = {}
         fields = [
-            ('intervalSec', '采样间隔（秒，20~600）'), ('windowMin', '统计窗口（分钟，2~30）'),
+            ('intervalSec', '采样/刷新联动间隔（秒，默认300=5分钟）'), ('windowMin', '统计窗口（分钟，2~30）'),
             ('slowRatio', '变慢阈值：当前流速低于自身峰速的比例（0.05~0.95）'), ('deadMin', '停流判定：近多少分钟消耗没涨（3~60）'),
             ('graceMin', '新计划宽限（分钟，0~180）'), ('keepMin', '每计划采样数据保留（分钟，30~720）'),
             ('cooldownMin', '告警冷却（分钟，0~720）'), ('recoverRatio', '恢复比例：异常后回到峰速的多少算恢复（0.1~1）'),
@@ -1887,17 +1999,19 @@ class AssistantCenterWindow(tk.Toplevel):
                 last_err = st.get('lastSampleErr') or ''
                 enabled = bool(cfg.get('enabled', True))
             groups = {}
-            counts = {'all': len(plans), 'dead': 0, 'slow': 0, 'pending': 0, 'normal': 0, 'budget': 0, 'other': 0}
+            counts = {'all': len(plans), 'dead': 0, 'slow': 0, 'pending': 0, 'normal': 0, 'budget': 0, 'gone': 0, 'other': 0}
             for p in plans:
                 if p.get('muted') or p.get('replacedBy'):
                     g = 'other'
+                elif p.get('gone'):
+                    g = 'gone'
                 else:
                     s = p.get('st') or 'pending'
                     g = s if s in ('dead', 'slow', 'pending', 'normal') else 'budget'
                 groups[p.get('k')] = g
                 counts[g] = counts.get(g, 0) + 1
             labels = {'all': '全部', 'dead': '停流', 'slow': '变慢', 'pending': '观察中', 'normal': '正常',
-                      'budget': '预算跑完/暂停/结束', 'other': '已忽略/已重建'}
+                      'budget': '预算跑完/暂停/结束', 'gone': '已暂停·消失', 'other': '已忽略/已重建'}
             for k, lb in self.mon_cards.items():
                 cur = (self.mon_filter == k)
                 lb.configure(text='%s %d' % (labels.get(k, k), counts.get(k, 0)),
@@ -1913,8 +2027,13 @@ class AssistantCenterWindow(tk.Toplevel):
                 elif groups.get(p.get('k')) != flt:
                     continue
                 rows.append(p)
-            rows.sort(key=lambda p: (9 if (p.get('muted') or p.get('replacedBy')) else mon_rank(p.get('st')),
-                                     -(p.get('lastAt') or 0)))
+            def _rk(p):
+                if p.get('muted') or p.get('replacedBy'):
+                    return 9
+                if p.get('gone'):
+                    return 8
+                return mon_rank(p.get('st'))
+            rows.sort(key=lambda p: (_rk(p), -(p.get('goneAt') if p.get('gone') else (p.get('lastAt') or 0))))
             tree = self.tree_mon
             sel = tree.selection()
             keep = sel[0] if sel else None
@@ -1936,12 +2055,14 @@ class AssistantCenterWindow(tk.Toplevel):
                     prefix += '【已重建→新计划】'
                 elif p.get('rebuiltAt'):
                     prefix += '【已标记重建】'
+                if p.get('gone'):
+                    prefix += '【已消失·已暂停】'
                 if p.get('delPlan'):
                     prefix += '【待删】'
                 roi_v = p.get('lastRoi') if p.get('lastRoi') is not None else p.get('lastRoi1h')
                 rm = monitorRemainMin(_numf(p.get('budget'), 0), _numf(p.get('lastCost'), 0), _numf(p.get('speed'), 0))
                 vals = (
-                    mon_status_label(p.get('st')),
+                    ('已暂停(消失)' if p.get('gone') else mon_status_label(p.get('st'))),
                     p.get('name') or p.get('id') or '',
                     p.get('accountName') or '',
                     mon_speed_text(p.get('speed')),
@@ -1961,7 +2082,7 @@ class AssistantCenterWindow(tk.Toplevel):
                     tree.selection_set(keep)
                 except Exception:
                     pass
-            tip = ('监控%s · 每 %d 秒采样一次 · 统计窗口 %d 分钟 · 变慢线 峰速×%d%% · 停流 %d 分钟没涨 · 峰速门槛 %g 元/时'
+            tip = ('监控%s · 每 %d 秒联动：后台先采样→采样完成后刷新调控页 · 统计窗口 %d 分钟 · 变慢线 峰速×%d%% · 停流 %d 分钟没涨 · 峰速门槛 %g 元/时'
                    % ('已启用' if enabled else '已关闭', cfg['intervalSec'], cfg['windowMin'],
                       _js_round(cfg['slowRatio'] * 100), cfg['deadMin'], cfg['minPeak']))
             if last_sample:

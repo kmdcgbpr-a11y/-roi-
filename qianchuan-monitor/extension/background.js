@@ -644,6 +644,21 @@ function ensureAssistantSoon(tabId) {
   } catch (_) {}
 }
 
+async function asstTabPrefs(bid) {
+  try {
+    const r = await chrome.storage.local.get('asstTab');
+    const m = (r && r.asstTab) || {};
+    return (m && typeof m === 'object') ? m : {};
+  } catch (_) { return {}; }
+}
+async function asstRememberTab(bid, fn, tabId) {
+  try {
+    const m = await asstTabPrefs(bid);
+    m[fn] = tabId;
+    await chrome.storage.local.set({ asstTab: m });
+  } catch (_) {}
+}
+
 async function runAsstRun(cmd) {
   const out = { reqId: cmd.reqId, fn: cmd.fn, ok: false, ts: Date.now(), name: cmd.name || '' };
   try {
@@ -652,21 +667,73 @@ async function runAsstRun(cmd) {
     let tabs = [];
     try { tabs = await chrome.tabs.query({}); } catch (_) {}
     const qc = tabs.filter(t => isQcUrl(t.url));
-    let t = null;
-    if (cmd.tab_id != null) t = qc.find(x => x.id === cmd.tab_id) || null;
-    if (!t) t = qc.find(x => x.active) || null;
-    if (!t && qc.length) t = qc[0];
-    if (!t) { out.error = 'no-qianchuan-tab'; }
+    if (!qc.length) { out.error = 'no-qianchuan-tab'; }
     else {
-      out.tab_id = t.id;
-      out.title = String(t.title || '').slice(0, 80);
-      out.url = String(t.url || '').slice(0, 300);
-      const okA = await ensureAssistant(t.id);
-      if (!okA) out.error = 'assistant-not-ready';
-      else {
-        const res = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'qf_run', fn: cmd.fn, args: cmd.args || {} }), cmd.max_ms || 180000, 'asst_run:' + cmd.fn);
-        if (res && res.ok) { out.ok = true; out.result = res.result; }
-        else out.error = (res && res.error) || 'run-failed';
+      const mem = await asstTabPrefs(bid);
+      const probeFns = (cmd.fn === 'monitorSample' || cmd.fn === 'scanPage');
+      const preferActive = !!(cmd.args && cmd.args.prefer_active);   // 手动「立即采样 / 采集当前页」：先看用户当前页面
+      const cands = [];
+      const add = t => { if (t && t.id != null && !cands.some(x => x.id === t.id)) cands.push(t); };
+      if (cmd.tab_id != null) add(qc.find(x => x.id === cmd.tab_id) || null);
+      const memId = mem[cmd.fn];
+      const memTab = memId != null ? (qc.find(x => x.id === memId) || null) : null;
+      const actTab = qc.find(x => x.active) || null;
+      if (preferActive || !probeFns) {
+        add(actTab);
+        add(memTab);
+        add(qc[0] || null);
+      } else {
+        // 自动后台采样：优先上次采样成功的标签（用户切到别的网页/软件时仍稳定采同一张列表），其次活动千川标签
+        add(memTab);
+        add(actTab);
+      }
+      if (probeFns) {
+        // 标题 / 地址像「追投任务列表 / 追投计划列表 / 素材」的优先；不像调控列表的次之
+        const score = t => {
+          const s = ((t.title || '') + ' ' + (t.url || '')).toLowerCase();
+          let v = 0;
+          if (/追投/.test(s)) v += 6;
+          if (/素材/.test(s)) v += 3;
+          if (/uni-prom/.test(s)) v += 2;
+          if (/调控/.test(s)) v -= 2;
+          return -v;
+        };
+        qc.slice().sort((a, b) => score(a) - score(b)).forEach(add);
+      }
+      let winner = null, lastRes = null, lastErr = '', lastT = null;
+      for (let ci = 0; ci < cands.length; ci++) {
+        const t = cands[ci];
+        lastT = t;
+        const okA = await ensureAssistant(t.id);
+        if (!okA) { lastErr = 'assistant-not-ready'; continue; }
+        let res = null;
+        try {
+          res = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'qf_run', fn: cmd.fn, args: cmd.args || {} }),
+            probeFns ? Math.min(cmd.max_ms || 12000, 12000) : (cmd.max_ms || 180000), 'asst_run:' + cmd.fn);
+        } catch (e) { lastErr = String((e && e.message) || e).slice(0, 160); lastRes = null; continue; }
+        if (res && res.ok) {
+          lastRes = res; lastErr = '';
+          if (!probeFns || (res.result && res.result.ok)) { winner = t; break; }
+        } else { lastErr = (res && res.error) || 'run-failed'; lastRes = res; }
+        if (!probeFns) break;
+      }
+      if (winner) {
+        out.tab_id = winner.id;
+        out.title = String(winner.title || '').slice(0, 80);
+        out.url = String(winner.url || '').slice(0, 300);
+        out.ok = true;
+        out.result = lastRes ? lastRes.result : null;
+        await asstRememberTab(bid, cmd.fn, winner.id);
+      } else if (lastRes && lastRes.ok) {
+        const t0 = lastT || qc[0];
+        out.tab_id = t0 && t0.id;
+        out.title = String(t0 && t0.title || '').slice(0, 80);
+        out.url = String(t0 && t0.url || '').slice(0, 300);
+        out.ok = true;
+        out.result = lastRes.result;
+      } else {
+        out.error = lastErr || 'run-failed';
+        if (lastT) out.tab_id = lastT.id;
       }
     }
   } catch (e) { out.error = String((e && e.message) || e).slice(0, 200); }
@@ -1094,8 +1161,21 @@ chrome.alarms.get('qc_poll', a => {
     chrome.alarms.create('qc_poll', { periodInMinutes: 5, delayInMinutes: 0.1 });
   }
 });
+/* 扩展每 5 分钟的计划刷新闹钟：软件在线时由软件接管周期（先计划监控采样 → 采样完成后再让软件下发 report?refresh=1 刷新调控页），
+   闹钟这边不再自行 F5，避免采样期间网页被刷新；软件不在时回退为原先的「每 5 分钟刷新监控页」行为。 */
+async function softRefreshFromAlarm() {
+  try {
+    const bid = await idReady;
+    const res = await withTimeout(fetch('http://127.0.0.1:8765/cycle?bid=' + encodeURIComponent(bid), { cache: 'no-store' }), 1800, 'cycle');
+    if (res && res.ok) {
+      const j = await res.json();
+      if (j && j.ok && j.managed) return;
+    }
+  } catch (_) {}
+  collectAll({ refresh: true });
+}
 chrome.alarms.onAlarm.addListener(a => {
-  if (a.name === 'qc_poll') collectAll({ refresh: true });
+  if (a.name === 'qc_poll') softRefreshFromAlarm();
   else if (a.name === 'cmd_poll') pollCommands();
 });
 chrome.runtime.onInstalled.addListener(() => {

@@ -44,7 +44,7 @@
       out.page = pageMeta();
       return out;
     },
-    // 只读 + 逐行悬停素材列读素材浮层：采集当前页并把指定行的素材ID读出来
+    // 只读 + 读素材ID：采集当前页 → 先读接口只读旁路快速补素材ID → 仍缺的行才逐行悬停素材列读浮层
     'scanWithMaterials': async function (args) {
       args = args || {};
       var r = D().scanPage(args.settings || {});
@@ -53,18 +53,56 @@
       out.page = pageMeta();
       out.materials = [];
       if (!r || !r.ok) return out;
-      var plans = (Array.isArray(args.targets) ? args.targets : []).filter(function (p) { return p && p.id; });
+      var targets = (Array.isArray(args.targets) ? args.targets : []).filter(function (p) { return p && p.id; });
+      if (!targets.length) return out;
+      // ① 接口只读旁路（快，一般几十毫秒）：旁听到的「任务 + 素材ID」直接补全
+      var nk = function (s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase(); };
+      try {
+        var api = await D().fetchApiHints(args.apiMs || 120);
+        var hints = (api && api.tasks) || [];
+        (r.records || []).forEach(function (rec) {
+          var have = (rec.materialIds || []).length, exp = rec.materialCount || 0;
+          if (have && (!exp || have >= exp)) return;
+          var hint = null;
+          for (var hi = 0; hi < hints.length; hi++) {
+            var h = hints[hi];
+            if (h.taskId && (String(h.taskId) === String(rec.planId || '') || String(h.taskId) === String(rec.id || ''))) { hint = h; break; }
+            if (h.name && rec.name && nk(h.name) === nk(rec.name)) { hint = h; break; }
+          }
+          if (hint && (hint.materialIds || []).length > have) {
+            rec.materialIds = hint.materialIds.slice();
+            rec.materialsSource = 'api';
+            if (!rec.materialCount) rec.materialCount = hint.materialIds.length;
+          }
+        });
+        out.apiHints = { captured: (api && api.captured) || 0, hints: hints.length };
+      } catch (e) {}
+      var recById = {};
+      (r.records || []).forEach(function (x) { recById[String(x.id)] = x; });
+      var plans = [];
+      targets.forEach(function (p) {
+        var rec = recById[String(p.id)];
+        var have = rec ? (rec.materialIds || []).length : 0;
+        var exp = rec ? (rec.materialCount || 0) : 0;
+        if (have && (!exp || have >= exp)) {
+          out.materials.push({ id: String(p.id), planId: String(p.planId || ''), name: String(p.name || ''),
+                               ok: true, ids: rec.materialIds.slice(), error: '', source: 'api' });
+        } else {
+          plans.push(p);
+        }
+      });
+      // ② 仍缺的才逐行悬停素材列（超时默认 1400ms，原来 3200ms 太久）；只会在页面已打开时读取，不点任何按钮
       if (!plans.length || !r.matCells) return out;
       var results = [];
       try {
-        results = await D().readPageMaterials(plans, r.matCells, { timeout: args.timeout || 3200 });
+        results = await D().readPageMaterials(plans, r.matCells, { timeout: args.timeout || 1400 });
       } catch (e) { results = []; }
-      out.materials = (results || []).map(function (x) {
-        return {
+      (results || []).forEach(function (x) {
+        out.materials.push({
           id: String(x.id || ''), planId: String(x.planId || ''), name: String(x.name || ''),
           ok: !!x.ok, ids: Array.isArray(x.ids) ? x.ids : [],
-          error: String(x.error || '').slice(0, 120)
-        };
+          error: String(x.error || '').slice(0, 120), source: 'hover'
+        });
       });
       return out;
     },

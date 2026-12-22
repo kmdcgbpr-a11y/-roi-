@@ -166,7 +166,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.13.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.14.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -182,7 +182,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.13.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.14.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -3555,6 +3555,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif urlparse(self.path).path == '/cycle':
+            # 扩展 5 分钟闹钟先问软件：软件在线时由软件接管周期（先计划监控采样，采样完成后再下发 report?refresh=1 刷新调控页）
+            _body = json.dumps({'ok': True, 'managed': True}).encode('utf-8')
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(_body)))
+            self.end_headers()
+            self.wfile.write(_body)
         elif urlparse(self.path).path == '/moncfg':
             # 扩展每轮采集前读取：各账号「直播间设置」里勾选的监控网页（URL 键列表）；没勾选/空 = 不限制（刷新全部监控页）
             qs = parse_qs(urlparse(self.path).query or '')
@@ -6299,6 +6309,7 @@ class App(tk.Tk):
         self.build()
         self.after(200, self.drain)
         self.after(1000, self.tick)
+        self.after(900, self._asst_tick)
         threading.Thread(target=serve, daemon=True).start()
         self.after(420, self._initial_sync)
         self.after(2500, self._startup_update_check)
@@ -7375,8 +7386,10 @@ class App(tk.Tk):
             '  不自动切「今天 / 调控中」、不圈选、不采集）；同网址多开时可只勾其中几张；全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
             '· 追投助手（顶部「🛠 追投助手」；已把同事的「千川追投批量助手 v1.14.0」的功能集成到本软件内部）：\n'
             '  浏览器扩展只保留两套程序共用的页面引擎（没有悬浮面板 / 工作台网页 / 工具栏弹窗），界面与数据全部在软件里：\n'
-            '  ① 计划监控：只读当前千川「追投任务 / 追投计划」列表页的消耗列，按设定间隔采样，算每条计划流速（元/时）与峰速，\n'
+            '  ① 计划监控：后台只读当前千川「追投任务 / 追投计划」列表页的消耗列（不切标签、不刷新网页；你切到别的网页 / 软件也照常采样），\n'
+            '     每 5 分钟（300 秒）一轮，与原 5 分钟刷新调控页联动：先采样 → 采样完成后再刷新调控页；算每条计划流速（元/时）与峰速，\n'
             '     判定 停流 / 变慢 / 观察中 / 正常 / 预算跑完 / 已暂停 / 审核中 / 已结束，全部显示在软件内（点状态卡筛选）；\n'
+            '     每次采样自动记录已消失的计划 → 判定为「已暂停·消失」，不再监控；重新出现则恢复监控；\n'
             '     采样时自动比对出价 / ROI / 预算变化记动作标注，也可手动「标注动作」并显示动作后有没有重新消耗；\n'
             '     异常可「重建并加入追投队列」、忽略 / 恢复、标记待删、导出 CSV；\n'
             '  ② 任务记录：采集当前千川任务列表（同一账户同名任务只记一次），逐行悬停素材列读素材ID，按素材ID勾选素材；\n'
@@ -8521,12 +8534,19 @@ class App(tk.Tk):
             pass
         self.after(200, self.drain)
 
-    def tick(self):
-        self.refresh()
+    def _asst_tick(self):
+        """每 1 秒检查一次追投助手：5 分钟联动周期（先后台采样 → 采样完成后再刷新调控页）。窗口最小化 / 在用别的软件时也照常跑。"""
         try:
             assistant_app.auto_tick(self, sys.modules[__name__])
         except Exception:
             write_crash_log('auto_tick:\n' + traceback.format_exc())
+        try:
+            self.after(1000, self._asst_tick)
+        except Exception:
+            pass
+
+    def tick(self):
+        self.refresh()
         self.after(5000, self.tick)
 
     def quit_app(self):
