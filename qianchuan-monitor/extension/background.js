@@ -651,14 +651,45 @@ async function asstTabPrefs(bid) {
     return (m && typeof m === 'object') ? m : {};
   } catch (_) { return {}; }
 }
-async function asstRememberTab(bid, fn, tabId) {
+function asstMemKey(fn, acct) { return fn + '|' + (acct || ''); }
+async function asstRememberTab(bid, fn, tabId, acct) {
   try {
     const m = await asstTabPrefs(bid);
-    m[fn] = tabId;
+    m[asstMemKey(fn, acct)] = tabId;
+    if (!acct) m[fn] = tabId;
     await chrome.storage.local.set({ asstTab: m });
   } catch (_) {}
 }
-
+// 页面属于哪个账号：与采集上报同一套规则（有命名标签分组 → g:分组名；否则按 URL 户ID → a:户ID）
+function tabAcctKey(t, gtitleMap) {
+  try {
+    const gid = (t && t.groupId != null && t.groupId >= 0) ? t.groupId : -1;
+    const gt = (gid >= 0 && gtitleMap) ? String(gtitleMap[gid] || '').replace(/\|/g, ' ').trim().slice(0, 24) : '';
+    if (gt) return 'g:' + gt;
+    const m = String((t && t.url) || '').match(/[?&](?:aavid|aadvid|advertiser_id|account_id)=(\d{4,})/);
+    if (m) return 'a:' + m[1];
+  } catch (_) {}
+  return '';
+}
+// 直播间设置里该账号「勾选的监控网页」：条目=页面 URL 键（整条网址生效）或 URL键@t标签号；空=不限制
+function tabTickedByCfg(t, ks, liveIds) {
+  try {
+    if (!Array.isArray(ks) || !ks.length) return true;
+    const k = pageUrlKey(t.url);
+    for (const e of ks) {
+      const s = String(e || '');
+      const i = s.indexOf('@t');
+      const kk = i < 0 ? s : s.slice(0, i);
+      if (kk !== k) continue;
+      if (i < 0) return true;
+      const tid = Number(s.slice(i + 2));
+      if (tid === t.id) return true;
+      if (!liveIds.has(tid)) return true;   // 当时勾的标签已关闭 / 浏览器重启 → 按整条网址生效
+    }
+    return false;
+  } catch (_) { return true; }
+}
+const ASST_TICK_FNS = ['monitorSample', 'scanPage', 'scanWithMaterials'];   // 计划采样 / 采集只在勾选网页上执行
 async function runAsstRun(cmd) {
   const out = { reqId: cmd.reqId, fn: cmd.fn, ok: false, ts: Date.now(), name: cmd.name || '' };
   try {
@@ -669,71 +700,93 @@ async function runAsstRun(cmd) {
     const qc = tabs.filter(t => isQcUrl(t.url));
     if (!qc.length) { out.error = 'no-qianchuan-tab'; }
     else {
-      const mem = await asstTabPrefs(bid);
-      const probeFns = (cmd.fn === 'monitorSample' || cmd.fn === 'scanPage');
-      const preferActive = !!(cmd.args && cmd.args.prefer_active);   // 手动「立即采样 / 采集当前页」：先看用户当前页面
-      const cands = [];
-      const add = t => { if (t && t.id != null && !cands.some(x => x.id === t.id)) cands.push(t); };
-      if (cmd.tab_id != null) add(qc.find(x => x.id === cmd.tab_id) || null);
-      const memId = mem[cmd.fn];
-      const memTab = memId != null ? (qc.find(x => x.id === memId) || null) : null;
-      const actTab = qc.find(x => x.active) || null;
-      if (preferActive || !probeFns) {
-        add(actTab);
-        add(memTab);
-        add(qc[0] || null);
-      } else {
-        // 自动后台采样：优先上次采样成功的标签（用户切到别的网页/软件时仍稳定采同一张列表），其次活动千川标签
-        add(memTab);
-        add(actTab);
+      const args = cmd.args || {};
+      const wantAcct = String(cmd.acct || args.acct || '');
+      // v1.15.0：追投助手按「目标账号」定位页面（账号 = 主页直播间设置的那个直播间，对应它绑定的网址 / 勾选网页）
+      let pool = qc.slice();
+      if (wantAcct) {
+        let gmap = {};
+        try { gmap = await fetchGroupTitleMap(qc); } catch (_) {}
+        pool = qc.filter(t => tabAcctKey(t, gmap) === wantAcct);
+        if (!pool.length) out.error = 'no-account-tab';
       }
-      if (probeFns) {
-        // 标题 / 地址像「追投任务列表 / 追投计划列表 / 素材」的优先；不像调控列表的次之
-        const score = t => {
-          const s = ((t.title || '') + ' ' + (t.url || '')).toLowerCase();
-          let v = 0;
-          if (/追投/.test(s)) v += 6;
-          if (/素材/.test(s)) v += 3;
-          if (/uni-prom/.test(s)) v += 2;
-          if (/调控/.test(s)) v -= 2;
-          return -v;
-        };
-        qc.slice().sort((a, b) => score(a) - score(b)).forEach(add);
+      if (pool.length && wantAcct && ASST_TICK_FNS.indexOf(cmd.fn) >= 0) {
+        let mcfg = {};
+        try { mcfg = await getMonCfg(bid); } catch (_) {}
+        const ks = (mcfg && Array.isArray(mcfg[wantAcct])) ? mcfg[wantAcct] : null;
+        if (ks && ks.length) {
+          const liveIds = new Set(qc.map(t => t.id));
+          pool = pool.filter(t => tabTickedByCfg(t, ks, liveIds));
+          if (!pool.length) out.error = 'no-ticked-page';
+        }
       }
-      let winner = null, lastRes = null, lastErr = '', lastT = null;
-      for (let ci = 0; ci < cands.length; ci++) {
-        const t = cands[ci];
-        lastT = t;
-        const okA = await ensureAssistant(t.id);
-        if (!okA) { lastErr = 'assistant-not-ready'; continue; }
-        let res = null;
-        try {
-          res = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'qf_run', fn: cmd.fn, args: cmd.args || {} }),
-            probeFns ? Math.min(cmd.max_ms || 12000, 12000) : (cmd.max_ms || 180000), 'asst_run:' + cmd.fn);
-        } catch (e) { lastErr = String((e && e.message) || e).slice(0, 160); lastRes = null; continue; }
-        if (res && res.ok) {
-          lastRes = res; lastErr = '';
-          if (!probeFns || (res.result && res.result.ok)) { winner = t; break; }
-        } else { lastErr = (res && res.error) || 'run-failed'; lastRes = res; }
-        if (!probeFns) break;
-      }
-      if (winner) {
-        out.tab_id = winner.id;
-        out.title = String(winner.title || '').slice(0, 80);
-        out.url = String(winner.url || '').slice(0, 300);
-        out.ok = true;
-        out.result = lastRes ? lastRes.result : null;
-        await asstRememberTab(bid, cmd.fn, winner.id);
-      } else if (lastRes && lastRes.ok) {
-        const t0 = lastT || qc[0];
-        out.tab_id = t0 && t0.id;
-        out.title = String(t0 && t0.title || '').slice(0, 80);
-        out.url = String(t0 && t0.url || '').slice(0, 300);
-        out.ok = true;
-        out.result = lastRes.result;
-      } else {
-        out.error = lastErr || 'run-failed';
-        if (lastT) out.tab_id = lastT.id;
+      if (pool.length) {
+        const mem = await asstTabPrefs(bid);
+        const probeFns = (cmd.fn === 'monitorSample' || cmd.fn === 'scanPage');
+        const preferActive = !!(args.prefer_active);   // 手动「立即采样 / 采集当前页」：先看用户当前页面
+        const cands = [];
+        const add = t => { if (t && t.id != null && !cands.some(x => x.id === t.id)) cands.push(t); };
+        if (cmd.tab_id != null) add(pool.find(x => x.id === cmd.tab_id) || null);
+        const memId = mem[asstMemKey(cmd.fn, wantAcct)];
+        const memLegacy = memId != null ? memId : mem[cmd.fn];
+        const memTab = memLegacy != null ? (pool.find(x => x.id === memLegacy) || null) : null;
+        const actTab = pool.find(x => x.active) || null;
+        if (preferActive || !probeFns) {
+          add(actTab);
+          add(memTab);
+          add(pool[0] || null);
+        } else {
+          // 自动后台采样：优先该账号上次采样成功的标签，其次活动千川标签（都在本账号勾选的网页范围内）
+          add(memTab);
+          add(actTab);
+        }
+        if (probeFns) {
+          const score = t => {
+            const s = ((t.title || '') + ' ' + (t.url || '')).toLowerCase();
+            let v = 0;
+            if (/追投/.test(s)) v += 6;
+            if (/素材/.test(s)) v += 3;
+            if (/uni-prom/.test(s)) v += 2;
+            if (/调控/.test(s)) v -= 2;
+            return -v;
+          };
+          pool.slice().sort((a, b) => score(a) - score(b)).forEach(add);
+        }
+        let winner = null, lastRes = null, lastErr = '', lastT = null;
+        for (let ci = 0; ci < cands.length; ci++) {
+          const t = cands[ci];
+          lastT = t;
+          const okA = await ensureAssistant(t.id);
+          if (!okA) { lastErr = 'assistant-not-ready'; continue; }
+          let res = null;
+          try {
+            res = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'qf_run', fn: cmd.fn, args: cmd.args || {} }),
+              probeFns ? Math.min(cmd.max_ms || 12000, 12000) : (cmd.max_ms || 180000), 'asst_run:' + cmd.fn);
+          } catch (e) { lastErr = String((e && e.message) || e).slice(0, 160); lastRes = null; continue; }
+          if (res && res.ok) {
+            lastRes = res; lastErr = '';
+            if (!probeFns || (res.result && res.result.ok)) { winner = t; break; }
+          } else { lastErr = (res && res.error) || 'run-failed'; lastRes = res; }
+          if (!probeFns) break;
+        }
+        if (winner) {
+          out.tab_id = winner.id;
+          out.title = String(winner.title || '').slice(0, 80);
+          out.url = String(winner.url || '').slice(0, 300);
+          out.ok = true;
+          out.result = lastRes ? lastRes.result : null;
+          await asstRememberTab(bid, cmd.fn, winner.id, wantAcct);
+        } else if (lastRes && lastRes.ok) {
+          const t0 = lastT || pool[0];
+          out.tab_id = t0 && t0.id;
+          out.title = String(t0 && t0.title || '').slice(0, 80);
+          out.url = String(t0 && t0.url || '').slice(0, 300);
+          out.ok = true;
+          out.result = lastRes.result;
+        } else {
+          out.error = lastErr || 'run-failed';
+          if (lastT) out.tab_id = lastT.id;
+        }
       }
     }
   } catch (e) { out.error = String((e && e.message) || e).slice(0, 200); }

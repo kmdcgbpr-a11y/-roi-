@@ -22,7 +22,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
 import assistant_app   # 追投助手中心（同事的千川追投批量助手已集成到软件内）
 
@@ -91,21 +91,27 @@ QIANCHUAN_HOME = 'https://qianchuan.jinritemai.com/'
 MONITOR_TTL = 7200   # 超过 2 小时没上报的直播间监控从列表清理
 SCAN_PERIOD_MIN = 5  # 扩展每 5 分钟采集一次（每轮先 F5 刷新监控页再读取）
 
-# ── 设计令牌（白色主色调） ────────────────────────────────
-BG       = '#F6F7F9'   # 窗口底：极浅灰白
+# ── 设计令牌（v1.15.0 小清新：薄荷绿 + 奶白） ────────────────────────────────
+BG       = '#F3FAF7'   # 窗口底：浅薄荷奶白
 SURFACE  = '#FFFFFF'   # 卡片：纯白
-SURFACE2 = '#F1F3F6'   # 内嵌 / 输入框 / 按钮
-LINE     = '#E5E9EF'   # 细分隔线
-TEXT     = '#1B2430'   # 主文字
-MUTED    = '#6B7787'   # 次文字
-DIM      = '#9AA5B1'   # 弱文字
-ACCENT   = '#E5484D'   # 强调红
+SURFACE2 = '#E8F5F0'   # 内嵌 / 输入框 / 按钮：浅薄荷
+LINE     = '#D7ECE4'   # 细分隔线
+TEXT     = '#1E3D35'   # 主文字：深墨绿
+MUTED    = '#5D7F76'   # 次文字
+DIM      = '#8FADA4'   # 弱文字
+ACCENT   = '#E5484D'   # 预警强调红（红色预警 / 危险操作）
 ACCENT_D = '#C62B31'   # 深红
-GREEN    = '#2E9E6B'
-AMBER    = '#C08A20'
+GREEN    = '#2E9E7E'
+AMBER    = '#C58A2A'
 ORANGE   = '#DF6E0D'   # 橙色预警主色
 ORANGE_D = '#A94B00'   # 橙色预警深文字
 ORANGE_BG = '#FFF1E0'  # 橙色预警行底
+# 小清新品牌色（按钮 / 标题装饰 / 选中态 / 直播中标签）：薄荷绿，不用于红色预警
+BRAND      = '#3AAE9B'
+BRAND_D    = '#237E70'
+BRAND_L    = '#57C0AE'
+BRAND_SOFT = '#E1F4EE'
+SELECT_BG  = '#DDF3EC'
 # 预警：全屏红色边框闪烁，中间保持白色
 ALERT_BORDER  = '#E5484D'
 ALERT_BORDER2 = '#FF7A7E'
@@ -166,7 +172,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.14.1'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.15.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -182,7 +188,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.14.1'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.15.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -534,6 +540,7 @@ def new_monitor(key, ts=0):
         'ext_ver_ts': 0,     # 最近一次收到该版本号上报的时间
         'flow_day': {'date': '', 'samples': {}},   # 当天全天流速样本：{date:'YYYY-MM-DD', samples:{任务: [[ts,cost],...]}}
         'last_flow_key': '', # 上一轮推荐重建的任务名单签名（变了才写日志，避免每轮重复刷）
+        'alias': '',         # v1.15.0：用户自定义的直播间名称（卡片标题 / 追投助手「目标账号」显示；留空 = 用自动识别的直播间名）
         'bind_url': '',      # 「直播间设置」绑定的直播间网址（开始监控优先打开它；点「开始监控」时自动绑定本次启动网址）
         'mon_urls': [],      # 「直播间设置」勾选的监控网页（页面 URL 键列表；空 = 不限制，刷新全部监控页）
     }
@@ -554,7 +561,10 @@ def live_label(m):
 
 
 def mon_display(m):
-    """卡片标题用的短名：最多 2 个直播间，其余 +N。"""
+    """卡片标题用的短名：优先用户自定义名称（alias），否则最多 2 个直播间，其余 +N。"""
+    alias = str(m.get('alias') or '').strip()
+    if alias:
+        return alias[:24]
     names = [str(lv.get('name') or '').strip() for lv in (m.get('lives') or [])]
     names = [n for n in names if n]
     if not names:
@@ -701,6 +711,8 @@ def load_snapshot():
                             m['flow_day'] = {'date': str(_fd.get('date') or ''), 'samples': _sm}
                         except (TypeError, ValueError):
                             m['flow_day'] = {'date': '', 'samples': {}}
+                    if item.get('alias'):
+                        m['alias'] = str(item.get('alias'))[:40]
                     if item.get('bind_url'):
                         m['bind_url'] = str(item.get('bind_url'))[:800]
                     _mu = item.get('mon_urls')
@@ -826,6 +838,7 @@ def save_snapshot():
                     'plan_types': (dict(m.get('plan_types')) if isinstance(m.get('plan_types'), dict) else None),
                     'ext_ver': m.get('ext_ver') or '',
                     'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                    'alias': m.get('alias') or '',
                     'bind_url': m.get('bind_url') or '',
                     'mon_urls': list(m.get('mon_urls') or []),
                     'added_ts': m.get('added_ts') or m.get('last_ts') or 0,
@@ -3514,6 +3527,7 @@ class Handler(BaseHTTPRequestHandler):
                         'opening': bool(m.get('open_ts') and time.time() - float(m.get('open_ts') or 0) < 30),
                         'ext_ver': m.get('ext_ver') or '',
                         'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                        'alias': m.get('alias') or '',
                         'bind_url': m.get('bind_url') or '',
                         'mon_urls': list(m.get('mon_urls') or []),
                         'saved': True,
@@ -3846,9 +3860,9 @@ class Card(tk.Frame):
 class Btn(tk.Label):
     """扁平按钮，带轻微 hover"""
     def __init__(self, master, text, command, primary=False, width=None, **kw):
-        bg = ACCENT if primary else SURFACE2
+        bg = BRAND if primary else SURFACE2
         fg = '#FFFFFF' if primary else TEXT
-        hover = '#F26065' if primary else '#E7EBF0'
+        hover = BRAND_L if primary else '#D9EEE7'
         super().__init__(master, text=text, font=(F_UI, 10), bg=bg, fg=fg,
                          padx=18, pady=8, cursor='hand2', width=width,
                          highlightbackground=LINE, highlightthickness=0 if primary else 1, **kw)
@@ -4303,7 +4317,7 @@ class LogWindow:
             self.win.attributes('-topmost', self.pin_on)
         except tk.TclError:
             pass
-        self.pin_btn.configure(bg=ACCENT if self.pin_on else SURFACE2,
+        self.pin_btn.configure(bg=BRAND if self.pin_on else SURFACE2,
                                fg='#FFFFFF' if self.pin_on else MUTED)
 
     def hide(self):
@@ -4340,9 +4354,9 @@ def _center_popup(win, parent, w, h):
 
 def _mini_btn(master, text, cmd, primary=False, danger=False):
     """小巧的文字按钮（规则管理列表 / 编辑窗用）。"""
-    bg = ACCENT if primary else ('#FDECEC' if danger else SURFACE2)
+    bg = BRAND if primary else ('#FDECEC' if danger else SURFACE2)
     fg = '#FFFFFF' if primary else (ACCENT_D if danger else TEXT)
-    hover = '#F26065' if primary else ('#F9D9DA' if danger else '#E7EBF0')
+    hover = BRAND_L if primary else ('#F9D9DA' if danger else '#D9EEE7')
     lb = tk.Label(master, text=text, font=(F_UI, 9), bg=bg, fg=fg,
                   padx=11, pady=5, cursor='hand2')
     lb.bind('<Button-1>', lambda e: (play_click_sound(), cmd()))
@@ -4722,6 +4736,132 @@ class RoiRuleEditWindow(tk.Toplevel):
         self.destroy()
 
 
+HELP_TEXT = (
+    '【多直播间 / 个人资料 / 标签分组】\n'
+    '· 按 Chrome 个人资料区分：多个 Chrome 个人资料（多开 Profile）各自登录一个直播间千川账号，\n'
+    '  每个个人资料各装一次本扩展 —— 每个个人资料各自是独立直播间（各自的扩展身份不同，互不合并、互不混入）；\n'
+    '· 按标签分组区分：同一个 Chrome 个人资料里也可以新建多个标签分组、分别登录不同的千川账号：\n'
+    '  一个标签分组 = 一张独立监控卡片（扩展按标签分组名区分，分组里的页都算这个直播间；\n'
+    '  不在任何分组里的页按户ID区分），同一个千川户放在不同分组也各算一个直播间，\n'
+    '  各自显示余额、直播间、计划条数、任务与预警，互不混入（卡片户ID 后会标出所在分组名）；\n'
+    '  请让每个标签分组里都保留一个「投放管理 → 调控」列表页。\n'
+    '· 每个直播间（每个个人资料里的每个标签分组 / 每个千川账号）各自每 5 分钟上报一次（每轮先把监控页 F5 刷新一次再读取，保证数据准确），软件按直播间分别显示为独立的监控卡片；\n'
+    '· 每一轮都只显示本轮新检测到的数据：某浏览器到下一轮时间还没上报（例如浏览器被关闭），\n'
+    '  卡片会立刻清空上一轮的余额、计划条数、任务数和「直播中」状态，改为显示「离线 · 未检测到新数据」，\n'
+    '  不会再沿用旧数据；重新打开浏览器并上报后自动恢复显示新数据。\n'
+    '· 红色全屏预警时只调动命中任务所在的那个浏览器窗口，不会切错直播间。\n'
+    '  多浏览器使用时，每个浏览器都要各加载一次本扩展（或点刷新图标更新到最新版）。\n\n'
+    '【已保存账号：保存 / 删除 / 开始监控】\n'
+    '· 所有添加过的账号（浏览器上报过的千川户）都会自动保存，关掉浏览器或重启软件后\n'
+    '  仍然保留账号卡片；账号没有打开/没有监控时卡片右下角显示「▶ 开始监控」。\n'
+    '· 点「▶ 开始监控」：自动打开（或激活）该账号上次监控的千川调控页（日期自动改今天），\n'
+    '  浏览器在线时由扩展直接开标签并保持最大化；浏览器没开时自动用该账号自己的\n'
+    '  Chrome 个人资料（多开 Profile）启动浏览器打开该页。\n'
+    '· 监控账号栏右侧「⟳ 立即刷新」：手动刷新 —— 不等 5 分钟一次的自动采集，马上让各在线浏览器\n'
+    '  的扩展先 F5 刷新监控页再采集上报（约 10~25 秒后更新；自动采集仍保持每 5 分钟一次，不受影响）。\n'
+    '· 监控账号栏右侧「⟳ 自动更新扩展」：一键把每个绑定账号的浏览器扩展更新到最新版，并逐个核对结果：\n'
+    '  成功的会在日志打 ✓、账号卡片底部显示「扩展 1.10.0」；若某个浏览器里还是旧版扩展\n'
+    '  （旧版不认识自动重载指令，无法远程更新），软件会自动为它打开 chrome://extensions 扩展管理页，\n'
+    '  只需点一下本扩展卡片上的刷新图标（↻）即升到最新（仅手动这一次），软件会自动识别并汇总；\n'
+    '  升级完成后，以后所有浏览器都能一键自动更新。卡片底部显示橙字「待更新」表示该浏览器还没刷新到最新版。\n'
+    '· 右上角连接状态：绿点 ● = 在线数，红点 ● = 掉线数（全部在线显示绿点「监控中」，\n'
+    '  全部掉线显示红点「全部掉线」），在线 / 掉线用颜色和文字分开，一眼区分。\n'
+    '· 直播间名只取当前千川户页面顶部绑定的那一个；一个浏览器只显示一个直播间，\n'
+    '  不会把同浏览器里别的千川户 / 别的抖音号拼进来（旧扩展的串名会自动纠正）。\n'
+    '· 点卡片右上角「删除」可选「删除（可恢复）」或「彻底删除（不可恢复）」：删除后即使它的浏览器还开着也会忽略上报；\n'
+    '  「彻底删除」会把这个直播间的存档信息永久删掉（不留恢复记录），适合清理别人电脑带过来的存档。\n'
+    '· 每张卡片下方有「暂停预警」「暂停监控」两个单独按钮：暂停预警只停该直播间的红/橙提醒\n'
+    '  （仍继续监控采集）；暂停监控则该浏览器扩展停止采集上报、也不参与预警，点「恢复监控」恢复。\n'
+    '· 卡片右侧单独显示该账号「控成本计划 X 条 · 放量计划 Y 条」：只统计追投计划（不统计主计划），\n'
+    '  按调控表「追投方式」列区分（控成本追投 = 控成本计划，放量追投 = 放量计划），只数「调控中」的行；\n'
+    '  监控时自动清空顶部「追投方式」筛选，保证两类计划同时显示。\n'
+    '· 预警列表 / 全屏提醒 / 页面横幅上的计划名称前会标注【控成本】或【放量】。\n'
+    '· 右上角「＋ 添加账号」：可一键打开千川后台去登录/打开新账号（进入调控页后自动保存），\n'
+    '  也能查看并「恢复 / 彻底删除」已删除的账号，以及「⚠ 彻底删除全部存档」。\n'
+    '· 顶部「🔍 一键识别」：扫描本机装了本扩展的 Chrome / Edge 个人资料，并请它们立刻扫描当前打开的\n'
+    '  千川网页来区分直播间（一个个人资料 / 一个标签分组 = 一个直播间；没打开的个人资料先打开再扫）。\n\n'
+    '· 直播间设置（监控卡片右上角「设置」）：① 绑定直播间网址 —— 保存后自动让该直播间的浏览器跳转到这个网址\n'
+    '  （同网址标签直接切过去并置前，没有就新开；浏览器不在线按该账号资料启动），点「▶ 开始监控」时也优先打开它，把当次启动的网址自动绑定到这里\n'
+    '  （可手填 / 清空）；保存后会弹出确认框说明绑定的网址、跳转指令与网页勾选结果；② 同一直播间的监控网页 —— 同一个或不同浏览器里打开的\n'
+    '  相同直播间调控页都会列出来，按来源浏览器分组，标记「已标记调控监控页 / 候选」「标签 #号」「已勾选 / 未勾选」；点「跳转」或点网页标题\n'
+    '  = 切到那个浏览器里那张网页并置前（不刷新、不改动）；③ 勾选监控网页 —— 扩展只刷新、采集、改动已勾选的网页（取消勾选后该网页不再 F5、\n'
+    '  不自动切「今天 / 调控中」、不圈选、不采集）；同网址多开时可只勾其中几张；全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
+    '· 追投助手（顶部「🛠 追投助手」；已把同事的「千川追投批量助手 v1.14.0」的功能集成到本软件内部）：\n'
+    '  浏览器扩展只保留两套程序共用的页面引擎（没有悬浮面板 / 工作台网页 / 工具栏弹窗），界面与数据全部在软件里：\n'
+    '  ① 计划监控：后台只读当前千川「追投任务 / 追投计划」列表页的消耗列（不切标签、不刷新网页；你切到别的网页 / 软件也照常采样），\n'
+    '     每 5 分钟（300 秒）一轮，与原 5 分钟刷新调控页联动：先采样 → 采样完成后再刷新调控页；算每条计划流速（元/时）与峰速，\n'
+    '     判定 停流 / 变慢 / 观察中 / 正常 / 预算跑完 / 已暂停 / 审核中 / 已结束，全部显示在软件内（点状态卡筛选）；\n'
+    '     每次采样自动记录已消失的计划 → 判定为「已暂停·消失」，不再监控；重新出现则恢复监控；\n'
+    '     采样时自动比对出价 / ROI / 预算变化记动作标注，也可手动「标注动作」并显示动作后有没有重新消耗；\n'
+    '     异常可「重建并加入追投队列」、忽略 / 恢复、标记待删、导出 CSV；\n'
+    '  ② 任务记录：采集当前千川任务列表（同一账户同名任务只记一次），逐行悬停素材列读素材ID，按素材ID勾选素材；\n'
+    '  ③ 素材搜索：按素材ID反查任务（任一命中 / 交集）；④ 追投队列：控成本·ROI / 控成本·出价 / 放量，执行时自动勾素材、\n'
+    '     点「追投」并填预算 / ROI / 出价 / 时长 / 任务名（绝不点提交，核对后自己提交）；⑤ 运行日志 / 设置（监控规则、任务名模板）；\n'
+    '  所有数据保存在本软件 last_state.json（不再存浏览器扩展里），不上传任何服务器。\n'
+    '【⚙ 设置（所有规则设置归类在这里：主界面「预警规则」卡片 → 右侧「⚙ 设置」按钮）】\n'
+    '· 设置窗口左侧分 7 类：① 预算预警规则  ② 调控支付ROI规则  ③ 流速推荐重建  ④ 预警效果  ⑤ 音效设置  ⑥ 通用设置  ⑦ 版本与更新；\n'
+    '  主界面「预警规则」卡片始终显示当前生效的全部规则摘要，改完立即生效。\n'
+    '· 预算预警规则：每条规则可选「调控预算范围」：下限（大于 / 大于等于 / 不限制）～ 上限\n'
+    '  （小于 / 小于等于 / 不限制），再选「监控方式」：按消耗占比（%）或按剩余预算（元），\n'
+    '  并分别设置橙色（软件内）/ 红色（全屏）阈值。\n'
+    '· 默认档位：预算<200：占比 ≥40%橙 / ≥50%红；预算>1000：剩余 <500橙 / <300红；\n'
+    '  预算>2000：剩余 <800橙 / <500红（范围更窄，优先于 >1000 档）。\n'
+    '· 默认规则（全部预算兜底）：未命中其他规则的任务按它判断（初始按占比 ≥50%橙 / ≥70%红，\n'
+    '  当前阈值以「设置 → 预算预警规则」底部灰底那条默认规则为准）。\n'
+    '  它就在「设置 → 预算预警规则」列表底部，同样可编辑（改范围 / 方式 / 阈值）或删除；\n'
+    '  删除后未命中任何规则的任务不再预警，可点「恢复默认规则」找回。\n'
+    '· 多条规则同时命中时，优先使用范围更窄的那条。\n'
+    '· 在「设置 → 预算预警规则」点「＋ 新建规则」填表保存；列表里可查看 / 编辑 / 删除任意规则，\n'
+    '  保存后立即按新规则重算全部直播间并通知扩展重新采集。\n'
+    '· 剩余预算 = 调控预算 − 追投消耗。\n'
+    '· 调控支付ROI 预警（独立规则，在「设置 → 调控支付ROI规则」里；可建多条，和预算档位规则分开）：\n'
+    '  每条规则可设「消耗前提」（调控消耗 > X 元才判这条规则，0/留空=不限制）+ 两种预警条件之一：\n'
+    '   ① 调控支付ROI 低于阈值：ROI ≤ 橙 / ≤ 红（需 0 < 红 ≤ 橙）；\n'
+    '   ② 调控支付ROI 比上一轮下降：较上一轮（上一次上报）下降 ≥ 橙% / ≥ 红%（需 0 < 橙 < 红）；\n'
+    '  任一规则达红色 → 全屏红框＋顶部提醒条；否则达橙色 → 软件内橙色。未命中即不预警。\n'
+    '  它和预算档位规则各自独立、互不影响；ROI 取自「投放管理 → 调控」表的「调控支付ROI」列\n'
+    '  （没这一列 / 单元格为「—」的任务不判 ROI；上一轮没有该任务数据时不判「下降」规则）。\n'
+    '· 流速推荐重建（「设置 → 流速推荐重建」，多规则自定义 + 当天全天数据）：每轮采集把每条计划的（时间, 调控消耗）\n'
+    '  记入当天全天数据（换天清零，重启软件仍保留当天记录）；流速（元/分钟）=（本轮调控消耗 − 上一轮调控消耗）÷ 间隔分钟。\n'
+    '  每条规则可设：环比对比时间（最近 X 分钟流速 对比 之前 X 分钟流速）、已消耗金额前置条件（消耗 ≥ X 元才判，0=不限）、\n'
+    '  最低基准流速（前一段均速 < X 元/分钟不判，0=不限）；触发条件三选一：① 环比下降 ≥ X% ② 环比下降 ≥ X 元/分钟\n'
+    '  ③ 多轮每轮消耗金额过低（每 X 分钟为 1 轮，连续 N 轮每轮新增消耗 < Y 元）。\n'
+    '  命中任一启用规则 → 预警列表显示「建议重建」：未命中橙/红的为紫底「建议重建 · 环比15分↓68%」；\n'
+    '  同时命中橙/红的保持原底色，触发规则列以「建议重建·环比15分↓68% ｜ 原规则」开头；\n'
+    '  「流速」列显示最近 5 分钟平均流速，顶部「推荐重建」统计 +1，运行日志也会提示。仅软件内推荐，不弹红/橙预警。\n'
+    '· 预警效果（「设置 → 预警效果」）：红色预警可分别开关：全屏红色提醒（屏幕四周红晕，鼠标可穿透）、\n'
+    '  软件弹窗提醒（顶部提醒条 + 命中清单 + 去改预算）、自动切到命中任务的浏览器（置前 + 定位调控页 + 圈选）；\n'
+    '  橙色预警可开关「软件弹窗提醒」（顶部橙色提醒条；默认关闭，只在软件内列表橙底高亮）。软件内列表高亮始终保留。\n'
+    '· 音效设置（「设置 → 音效设置」）：① 软件内按键点击音效（按钮点击时轻短滴声，可关）；② 红色 / 橙色预警提示音\n'
+    '  （可分别开关）；音效可选「系统默认提示音」或自定义 .wav 文件（「选择 WAV…」/「试听」/「恢复默认」），点「应用」保存。\n'
+    '· 通用设置（「设置 → 通用设置」）：重复提醒间隔（同一批红色任务一直没处理时，每隔多少分钟\n'
+    '  重新提醒一次，最小 0.5 分钟；有新任务变红会立刻提醒）、暂停全部预警（只采集不提醒，\n'
+    '  单个直播间的暂停仍在卡片上单独设置）、预览预警（弹一次示例红色全屏看效果）。\n'
+    '· 版本与更新（「设置 → 版本与更新」）：显示当前软件版本与配套扩展版本；每次启动软件约 2~3 秒后\n'
+    '  自动检测 GitHub 仓库的最新 Release（后台进行，不卡界面；可在该页取消勾选「每次启动软件时自动检测」），\n'
+    '  发现新版本时主界面「预警规则」标题旁会出现「⬆ 发现新版本」提示，并询问是否打开发布页；\n'
+    '  也可点「立即检测更新」随时手动检测，有新版时可点「下载新版本」直接下载 zip 发布包。\n'
+    '· 橙色预警仅软件内高亮；红色预警全屏红色光晕提醒，并自动把该直播间浏览器切到\n'
+    '  监控的调控计划列表、保持最大化、圈选命中任务（列表最后一列显示触发规则）。\n'
+    '· 加预算后（占比/余额回落到红线以下）：下一次上报（≤5 分钟）自动收起全屏提醒，\n'
+    '  并清掉页面上的高亮圈选与顶部横幅，不会继续重复标记。\n\n'
+    '【为什么「去改预算」没跳到千川窗口？】\n'
+    '自动切换窗口/标签/圈选任务行依赖 Chrome 扩展；\n'
+    '扩展未加载时只能把浏览器窗口置前，无法定位到具体标签。\n\n'
+    '最简安装（一次性）：\n'
+    '1. 双击本目录下的「1_先安装扩展.bat」，它会把扩展路径复制到剪贴板\n'
+    '   并打开 chrome://extensions\n'
+    '2. 右上角开启「开发者模式」\n'
+    '3. 点「加载已解压的扩展程序」，在文件夹框 Ctrl+V 粘贴路径，回车\n'
+    '4. 若之前已加载过旧版，直接点该扩展卡片上的「刷新」图标即可\n'
+    '5. 刷新一次千川后台页面（不必重新登录），状态灯变「监控中」即生效\n\n'
+    '之后：\n'
+    '· 预警条每条命中任务旁都有「去改预算 →」，点它即可\n'
+    '  自动切到该直播间浏览器里监控的调控计划列表标签、保持最大化并圈选该任务行；\n'
+    '· 主面板选中行后点「去改预算 →」或双击行同样生效。'
+)
+
+
 def _scroll_area(parent, bg=SURFACE):
     """带竖向滚动条的 Canvas 区域：返回 (wrap, inner)，把子控件放进 inner 即可。"""
     wrap = tk.Frame(parent, bg=bg, highlightbackground=LINE, highlightthickness=1)
@@ -4750,6 +4890,7 @@ class SettingsWindow(tk.Toplevel):
         ('sound', '音效设置', '按键音 · 预警音自定义'),
         ('general', '通用设置', '提醒间隔 · 暂停 · 预览'),
         ('update', '版本与更新', '检测 GitHub 新版本'),
+        ('about', '使用说明', '功能 · 操作 · 常见问题'),
     )
 
     def __init__(self, parent, app, page='budget'):
@@ -4822,7 +4963,8 @@ class SettingsWindow(tk.Toplevel):
         if key not in self._pages:
             cls = {'budget': BudgetRulesPage, 'roi': RoiRulesPage, 'flow': FlowRulesPage,
                    'alertfx': AlertFxPage, 'sound': SoundPage,
-                   'general': GeneralSettingsPage, 'update': UpdatePage}[key]
+                   'general': GeneralSettingsPage, 'update': UpdatePage,
+                   'about': AboutPage}[key]
             self._pages[key] = cls(self.panel, self.app, self)
         pg = self._pages[key]
         pg.pack(fill='both', expand=True)
@@ -4851,6 +4993,54 @@ class SettingsWindow(tk.Toplevel):
             pass
         try:
             self.destroy()
+        except Exception:
+            pass
+
+
+
+
+class AboutPage(tk.Frame):
+    """设置 → 使用说明：软件全部说明 / 关于 / 安装与操作 / 追投助手说明都集中在这里。"""
+
+    def __init__(self, parent, app, settings):
+        super().__init__(parent, bg=SURFACE)
+        self.app = app
+        self.settings = settings
+        head = tk.Frame(self, bg=SURFACE)
+        head.pack(fill='x', padx=20, pady=(16, 4))
+        tk.Label(head, text='使用说明', font=(F_UI, 14, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        tk.Label(head, text='功能、安装、扩展更新、追投助手、常见问题都集中在这里（其他页面只保留操作与状态）',
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE, justify='left', wraplength=760).pack(anchor='w', pady=(3, 0))
+        box = tk.Frame(self, bg=SURFACE)
+        box.pack(fill='both', expand=True, padx=20, pady=(8, 12))
+        tip = tk.Frame(box, bg=BRAND_SOFT)
+        tip.pack(fill='x', pady=(0, 8))
+        tk.Label(tip, text='提示：左侧选择其他分类即可修改规则 / 音效 / 版本；本页只读，可滚动查看或复制。',
+                 font=(F_UI, 8), fg=BRAND_D, bg=BRAND_SOFT).pack(anchor='w', padx=10, pady=6)
+        wrap = tk.Frame(box, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        wrap.pack(fill='both', expand=True)
+        txt = tk.Text(wrap, font=(F_UI, 9), bg='#FBFEFC', fg=TEXT, relief='flat', bd=0,
+                      highlightthickness=0, wrap='word', padx=14, pady=10,
+                      spacing1=2, spacing3=2, insertbackground=TEXT, cursor='arrow')
+        sb = ttk.Scrollbar(wrap, orient='vertical', command=txt.yview, style='Q.Vertical.TScrollbar')
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        txt.pack(side='left', fill='both', expand=True)
+        self.txt = txt
+        self.on_show()
+
+    def on_show(self):
+        try:
+            body = HELP_TEXT
+            extra = getattr(getattr(self.app, 'asst', None), 'HELP_TEXT', None) if False else None
+            try:
+                body = body + '\n\n' + str(getattr(__import__('assistant_app'), 'HELP_TEXT', '') or '')
+            except Exception:
+                pass
+            self.txt.configure(state='normal')
+            self.txt.delete('1.0', 'end')
+            self.txt.insert('1.0', body)
+            self.txt.configure(state='disabled')
         except Exception:
             pass
 
@@ -6369,7 +6559,7 @@ class App(tk.Tk):
                      font=(F_UI, 10))
         st.configure('Q.Treeview.Heading', background=SURFACE, foreground=MUTED,
                      borderwidth=0, relief='flat', font=(F_UI, 9))
-        st.map('Q.Treeview', background=[('selected', '#FDEEEF')],
+        st.map('Q.Treeview', background=[('selected', SELECT_BG)],
                foreground=[('selected', TEXT)])
         try:
             st.layout('Q.Treeview', [('Q.Treeview.treearea', {'sticky': 'nswe'})])
@@ -6402,14 +6592,13 @@ class App(tk.Tk):
         # 顶部品牌区
         head = tk.Frame(self, bg=BG)
         head.pack(fill='x', padx=30, pady=(20, 14))
-        mark = tk.Frame(head, bg=ACCENT, width=8, height=30)
+        mark = tk.Frame(head, bg=BRAND, width=8, height=30)
         mark.pack(side='left', padx=(0, 14))
         titles = tk.Frame(head, bg=BG)
         titles.pack(side='left')
         tk.Label(titles, text='千川调控预算监控', font=(F_UI, 19, 'bold'),
                  fg=TEXT, bg=BG).pack(anchor='w')
-        tk.Label(titles, text='每个浏览器一个直播间  ·  每 5 分钟自动刷新页面采集  ·  达阈值预警（橙：软件内 / 红：全屏）',
-                 font=(F_UI, 9), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 0))
+        tk.Label(titles, text='清爽看板 · 多直播间实时预警', font=(F_UI, 9), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 0))
 
         self.pill = Card(head, radius=18, fill=SURFACE2, pad=12, height=38, width=340)
         self.pill.pack(side='right')
@@ -6449,7 +6638,7 @@ class App(tk.Tk):
         self._ext_update = None      # 正在进行的自动更新任务状态（见 auto_update_extensions）
         self._ext_gen = 0            # 自动更新轮次编号：旧轮次的回调自动作废
         self._ext_update_at = 0
-        self.acc_hint = tk.Label(acc_head, text='账号可删除；未打开的点「开始监控」',
+        self.acc_hint = tk.Label(acc_head, text='',
                                  font=(F_UI, 9), fg=MUTED, bg=BG)
         self.acc_hint.pack(side='left', padx=(10, 0))
 
@@ -6503,7 +6692,7 @@ class App(tk.Tk):
         self.update_badge = tk.Label(row1, text='', font=(F_UI, 10, 'bold'), fg=ACCENT_D,
                                      bg=SURFACE, cursor='hand2')
         self.update_badge.bind('<Button-1>', lambda e: self.open_settings('update'))
-        self._rule_hint = tk.Label(row1, text='预算规则 / ROI规则 / 流速推荐 / 通用设置 / 版本更新 都归类在「⚙ 设置」里',
+        self._rule_hint = tk.Label(row1, text='',
                                    font=(F_UI, 8), fg=DIM, bg=SURFACE)
         self._rule_hint.pack(side='left', padx=(12, 0))
         self.settings_btn = Btn(row1, '⚙ 设置', self.open_settings, primary=True, width=6)
@@ -6528,7 +6717,7 @@ class App(tk.Tk):
                  fg=TEXT, bg=SURFACE).pack(side='left')
         self.go_btn = Btn(lh, '去改预算 →', self.jump_selected, primary=True)
         self.go_btn.pack(side='right')
-        self.list_hint = tk.Label(lh, text='双击行同样可跳转', font=(F_UI, 9),
+        self.list_hint = tk.Label(lh, text='', font=(F_UI, 9),
                                   fg=DIM, bg=SURFACE)
         self.list_hint.pack(side='right', padx=(0, 12))
         hairline(lb, LINE).pack(fill='x', pady=(0, 8))
@@ -6561,7 +6750,7 @@ class App(tk.Tk):
         tk.Label(bottom, text='v%s  ·  数据仅在本机流转  ·  扩展复用现有登录态，无需重新登录' % APP_VERSION,
                  font=(F_UI, 9), fg=DIM, bg=BG).pack(side='left')
         Btn(bottom, '退出', self.quit_app, width=6).pack(side='right')
-        Btn(bottom, '安装说明', self.show_help, width=8).pack(side='right', padx=(0, 8))
+        Btn(bottom, '使用说明', self.show_help, width=8).pack(side='right', padx=(0, 8))
         self.log_btn = Btn(bottom, '运行日志', self.toggle_log, width=8)
         self.log_btn.pack(side='right', padx=(0, 8))
 
@@ -7339,129 +7528,12 @@ class App(tk.Tk):
             pass
 
     def show_help(self):
-        messagebox.showinfo('扩展安装 / 跳转说明',
-            '【多直播间 / 个人资料 / 标签分组】\n'
-            '· 按 Chrome 个人资料区分：多个 Chrome 个人资料（多开 Profile）各自登录一个直播间千川账号，\n'
-            '  每个个人资料各装一次本扩展 —— 每个个人资料各自是独立直播间（各自的扩展身份不同，互不合并、互不混入）；\n'
-            '· 按标签分组区分：同一个 Chrome 个人资料里也可以新建多个标签分组、分别登录不同的千川账号：\n'
-            '  一个标签分组 = 一张独立监控卡片（扩展按标签分组名区分，分组里的页都算这个直播间；\n'
-            '  不在任何分组里的页按户ID区分），同一个千川户放在不同分组也各算一个直播间，\n'
-            '  各自显示余额、直播间、计划条数、任务与预警，互不混入（卡片户ID 后会标出所在分组名）；\n'
-            '  请让每个标签分组里都保留一个「投放管理 → 调控」列表页。\n'
-            '· 每个直播间（每个个人资料里的每个标签分组 / 每个千川账号）各自每 5 分钟上报一次（每轮先把监控页 F5 刷新一次再读取，保证数据准确），软件按直播间分别显示为独立的监控卡片；\n'
-            '· 每一轮都只显示本轮新检测到的数据：某浏览器到下一轮时间还没上报（例如浏览器被关闭），\n'
-            '  卡片会立刻清空上一轮的余额、计划条数、任务数和「直播中」状态，改为显示「离线 · 未检测到新数据」，\n'
-            '  不会再沿用旧数据；重新打开浏览器并上报后自动恢复显示新数据。\n'
-            '· 红色全屏预警时只调动命中任务所在的那个浏览器窗口，不会切错直播间。\n'
-            '  多浏览器使用时，每个浏览器都要各加载一次本扩展（或点刷新图标更新到最新版）。\n\n'
-            '【已保存账号：保存 / 删除 / 开始监控】\n'
-            '· 所有添加过的账号（浏览器上报过的千川户）都会自动保存，关掉浏览器或重启软件后\n'
-            '  仍然保留账号卡片；账号没有打开/没有监控时卡片右下角显示「▶ 开始监控」。\n'
-            '· 点「▶ 开始监控」：自动打开（或激活）该账号上次监控的千川调控页（日期自动改今天），\n'
-            '  浏览器在线时由扩展直接开标签并保持最大化；浏览器没开时自动用该账号自己的\n'
-            '  Chrome 个人资料（多开 Profile）启动浏览器打开该页。\n'
-            '· 监控账号栏右侧「⟳ 立即刷新」：手动刷新 —— 不等 5 分钟一次的自动采集，马上让各在线浏览器\n'
-            '  的扩展先 F5 刷新监控页再采集上报（约 10~25 秒后更新；自动采集仍保持每 5 分钟一次，不受影响）。\n'
-            '· 监控账号栏右侧「⟳ 自动更新扩展」：一键把每个绑定账号的浏览器扩展更新到最新版，并逐个核对结果：\n'
-            '  成功的会在日志打 ✓、账号卡片底部显示「扩展 1.10.0」；若某个浏览器里还是旧版扩展\n'
-            '  （旧版不认识自动重载指令，无法远程更新），软件会自动为它打开 chrome://extensions 扩展管理页，\n'
-            '  只需点一下本扩展卡片上的刷新图标（↻）即升到最新（仅手动这一次），软件会自动识别并汇总；\n'
-            '  升级完成后，以后所有浏览器都能一键自动更新。卡片底部显示橙字「待更新」表示该浏览器还没刷新到最新版。\n'
-            '· 右上角连接状态：绿点 ● = 在线数，红点 ● = 掉线数（全部在线显示绿点「监控中」，\n'
-            '  全部掉线显示红点「全部掉线」），在线 / 掉线用颜色和文字分开，一眼区分。\n'
-            '· 直播间名只取当前千川户页面顶部绑定的那一个；一个浏览器只显示一个直播间，\n'
-            '  不会把同浏览器里别的千川户 / 别的抖音号拼进来（旧扩展的串名会自动纠正）。\n'
-            '· 点卡片右上角「删除」可选「删除（可恢复）」或「彻底删除（不可恢复）」：删除后即使它的浏览器还开着也会忽略上报；\n'
-            '  「彻底删除」会把这个直播间的存档信息永久删掉（不留恢复记录），适合清理别人电脑带过来的存档。\n'
-            '· 每张卡片下方有「暂停预警」「暂停监控」两个单独按钮：暂停预警只停该直播间的红/橙提醒\n'
-            '  （仍继续监控采集）；暂停监控则该浏览器扩展停止采集上报、也不参与预警，点「恢复监控」恢复。\n'
-            '· 卡片右侧单独显示该账号「控成本计划 X 条 · 放量计划 Y 条」：只统计追投计划（不统计主计划），\n'
-            '  按调控表「追投方式」列区分（控成本追投 = 控成本计划，放量追投 = 放量计划），只数「调控中」的行；\n'
-            '  监控时自动清空顶部「追投方式」筛选，保证两类计划同时显示。\n'
-            '· 预警列表 / 全屏提醒 / 页面横幅上的计划名称前会标注【控成本】或【放量】。\n'
-            '· 右上角「＋ 添加账号」：可一键打开千川后台去登录/打开新账号（进入调控页后自动保存），\n'
-            '  也能查看并「恢复 / 彻底删除」已删除的账号，以及「⚠ 彻底删除全部存档」。\n'
-            '· 顶部「🔍 一键识别」：扫描本机装了本扩展的 Chrome / Edge 个人资料，并请它们立刻扫描当前打开的\n'
-            '  千川网页来区分直播间（一个个人资料 / 一个标签分组 = 一个直播间；没打开的个人资料先打开再扫）。\n\n'
-            '· 直播间设置（监控卡片右上角「设置」）：① 绑定直播间网址 —— 保存后自动让该直播间的浏览器跳转到这个网址\n'
-            '  （同网址标签直接切过去并置前，没有就新开；浏览器不在线按该账号资料启动），点「▶ 开始监控」时也优先打开它，把当次启动的网址自动绑定到这里\n'
-            '  （可手填 / 清空）；保存后会弹出确认框说明绑定的网址、跳转指令与网页勾选结果；② 同一直播间的监控网页 —— 同一个或不同浏览器里打开的\n'
-            '  相同直播间调控页都会列出来，按来源浏览器分组，标记「已标记调控监控页 / 候选」「标签 #号」「已勾选 / 未勾选」；点「跳转」或点网页标题\n'
-            '  = 切到那个浏览器里那张网页并置前（不刷新、不改动）；③ 勾选监控网页 —— 扩展只刷新、采集、改动已勾选的网页（取消勾选后该网页不再 F5、\n'
-            '  不自动切「今天 / 调控中」、不圈选、不采集）；同网址多开时可只勾其中几张；全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
-            '· 追投助手（顶部「🛠 追投助手」；已把同事的「千川追投批量助手 v1.14.0」的功能集成到本软件内部）：\n'
-            '  浏览器扩展只保留两套程序共用的页面引擎（没有悬浮面板 / 工作台网页 / 工具栏弹窗），界面与数据全部在软件里：\n'
-            '  ① 计划监控：后台只读当前千川「追投任务 / 追投计划」列表页的消耗列（不切标签、不刷新网页；你切到别的网页 / 软件也照常采样），\n'
-            '     每 5 分钟（300 秒）一轮，与原 5 分钟刷新调控页联动：先采样 → 采样完成后再刷新调控页；算每条计划流速（元/时）与峰速，\n'
-            '     判定 停流 / 变慢 / 观察中 / 正常 / 预算跑完 / 已暂停 / 审核中 / 已结束，全部显示在软件内（点状态卡筛选）；\n'
-            '     每次采样自动记录已消失的计划 → 判定为「已暂停·消失」，不再监控；重新出现则恢复监控；\n'
-            '     采样时自动比对出价 / ROI / 预算变化记动作标注，也可手动「标注动作」并显示动作后有没有重新消耗；\n'
-            '     异常可「重建并加入追投队列」、忽略 / 恢复、标记待删、导出 CSV；\n'
-            '  ② 任务记录：采集当前千川任务列表（同一账户同名任务只记一次），逐行悬停素材列读素材ID，按素材ID勾选素材；\n'
-            '  ③ 素材搜索：按素材ID反查任务（任一命中 / 交集）；④ 追投队列：控成本·ROI / 控成本·出价 / 放量，执行时自动勾素材、\n'
-            '     点「追投」并填预算 / ROI / 出价 / 时长 / 任务名（绝不点提交，核对后自己提交）；⑤ 运行日志 / 设置（监控规则、任务名模板）；\n'
-            '  所有数据保存在本软件 last_state.json（不再存浏览器扩展里），不上传任何服务器。\n'
-            '【⚙ 设置（所有规则设置归类在这里：主界面「预警规则」卡片 → 右侧「⚙ 设置」按钮）】\n'
-            '· 设置窗口左侧分 7 类：① 预算预警规则  ② 调控支付ROI规则  ③ 流速推荐重建  ④ 预警效果  ⑤ 音效设置  ⑥ 通用设置  ⑦ 版本与更新；\n'
-            '  主界面「预警规则」卡片始终显示当前生效的全部规则摘要，改完立即生效。\n'
-            '· 预算预警规则：每条规则可选「调控预算范围」：下限（大于 / 大于等于 / 不限制）～ 上限\n'
-            '  （小于 / 小于等于 / 不限制），再选「监控方式」：按消耗占比（%）或按剩余预算（元），\n'
-            '  并分别设置橙色（软件内）/ 红色（全屏）阈值。\n'
-            '· 默认档位：预算<200：占比 ≥40%橙 / ≥50%红；预算>1000：剩余 <500橙 / <300红；\n'
-            '  预算>2000：剩余 <800橙 / <500红（范围更窄，优先于 >1000 档）。\n'
-            '· 默认规则（全部预算兜底）：未命中其他规则的任务按它判断（初始按占比 ≥50%橙 / ≥70%红，\n'
-            '  当前阈值以「设置 → 预算预警规则」底部灰底那条默认规则为准）。\n'
-            '  它就在「设置 → 预算预警规则」列表底部，同样可编辑（改范围 / 方式 / 阈值）或删除；\n'
-            '  删除后未命中任何规则的任务不再预警，可点「恢复默认规则」找回。\n'
-            '· 多条规则同时命中时，优先使用范围更窄的那条。\n'
-            '· 在「设置 → 预算预警规则」点「＋ 新建规则」填表保存；列表里可查看 / 编辑 / 删除任意规则，\n'
-            '  保存后立即按新规则重算全部直播间并通知扩展重新采集。\n'
-            '· 剩余预算 = 调控预算 − 追投消耗。\n'
-            '· 调控支付ROI 预警（独立规则，在「设置 → 调控支付ROI规则」里；可建多条，和预算档位规则分开）：\n'
-            '  每条规则可设「消耗前提」（调控消耗 > X 元才判这条规则，0/留空=不限制）+ 两种预警条件之一：\n'
-            '   ① 调控支付ROI 低于阈值：ROI ≤ 橙 / ≤ 红（需 0 < 红 ≤ 橙）；\n'
-            '   ② 调控支付ROI 比上一轮下降：较上一轮（上一次上报）下降 ≥ 橙% / ≥ 红%（需 0 < 橙 < 红）；\n'
-            '  任一规则达红色 → 全屏红框＋顶部提醒条；否则达橙色 → 软件内橙色。未命中即不预警。\n'
-            '  它和预算档位规则各自独立、互不影响；ROI 取自「投放管理 → 调控」表的「调控支付ROI」列\n'
-            '  （没这一列 / 单元格为「—」的任务不判 ROI；上一轮没有该任务数据时不判「下降」规则）。\n'
-            '· 流速推荐重建（「设置 → 流速推荐重建」，多规则自定义 + 当天全天数据）：每轮采集把每条计划的（时间, 调控消耗）\n'
-            '  记入当天全天数据（换天清零，重启软件仍保留当天记录）；流速（元/分钟）=（本轮调控消耗 − 上一轮调控消耗）÷ 间隔分钟。\n'
-            '  每条规则可设：环比对比时间（最近 X 分钟流速 对比 之前 X 分钟流速）、已消耗金额前置条件（消耗 ≥ X 元才判，0=不限）、\n'
-            '  最低基准流速（前一段均速 < X 元/分钟不判，0=不限）；触发条件三选一：① 环比下降 ≥ X% ② 环比下降 ≥ X 元/分钟\n'
-            '  ③ 多轮每轮消耗金额过低（每 X 分钟为 1 轮，连续 N 轮每轮新增消耗 < Y 元）。\n'
-            '  命中任一启用规则 → 预警列表显示「建议重建」：未命中橙/红的为紫底「建议重建 · 环比15分↓68%」；\n'
-            '  同时命中橙/红的保持原底色，触发规则列以「建议重建·环比15分↓68% ｜ 原规则」开头；\n'
-            '  「流速」列显示最近 5 分钟平均流速，顶部「推荐重建」统计 +1，运行日志也会提示。仅软件内推荐，不弹红/橙预警。\n'
-            '· 预警效果（「设置 → 预警效果」）：红色预警可分别开关：全屏红色提醒（屏幕四周红晕，鼠标可穿透）、\n'
-            '  软件弹窗提醒（顶部提醒条 + 命中清单 + 去改预算）、自动切到命中任务的浏览器（置前 + 定位调控页 + 圈选）；\n'
-            '  橙色预警可开关「软件弹窗提醒」（顶部橙色提醒条；默认关闭，只在软件内列表橙底高亮）。软件内列表高亮始终保留。\n'
-            '· 音效设置（「设置 → 音效设置」）：① 软件内按键点击音效（按钮点击时轻短滴声，可关）；② 红色 / 橙色预警提示音\n'
-            '  （可分别开关）；音效可选「系统默认提示音」或自定义 .wav 文件（「选择 WAV…」/「试听」/「恢复默认」），点「应用」保存。\n'
-            '· 通用设置（「设置 → 通用设置」）：重复提醒间隔（同一批红色任务一直没处理时，每隔多少分钟\n'
-            '  重新提醒一次，最小 0.5 分钟；有新任务变红会立刻提醒）、暂停全部预警（只采集不提醒，\n'
-            '  单个直播间的暂停仍在卡片上单独设置）、预览预警（弹一次示例红色全屏看效果）。\n'
-            '· 版本与更新（「设置 → 版本与更新」）：显示当前软件版本与配套扩展版本；每次启动软件约 2~3 秒后\n'
-            '  自动检测 GitHub 仓库的最新 Release（后台进行，不卡界面；可在该页取消勾选「每次启动软件时自动检测」），\n'
-            '  发现新版本时主界面「预警规则」标题旁会出现「⬆ 发现新版本」提示，并询问是否打开发布页；\n'
-            '  也可点「立即检测更新」随时手动检测，有新版时可点「下载新版本」直接下载 zip 发布包。\n'
-            '· 橙色预警仅软件内高亮；红色预警全屏红色光晕提醒，并自动把该直播间浏览器切到\n'
-            '  监控的调控计划列表、保持最大化、圈选命中任务（列表最后一列显示触发规则）。\n'
-            '· 加预算后（占比/余额回落到红线以下）：下一次上报（≤5 分钟）自动收起全屏提醒，\n'
-            '  并清掉页面上的高亮圈选与顶部横幅，不会继续重复标记。\n\n'
-            '【为什么「去改预算」没跳到千川窗口？】\n'
-            '自动切换窗口/标签/圈选任务行依赖 Chrome 扩展；\n'
-            '扩展未加载时只能把浏览器窗口置前，无法定位到具体标签。\n\n'
-            '最简安装（一次性）：\n'
-            '1. 双击本目录下的「1_先安装扩展.bat」，它会把扩展路径复制到剪贴板\n'
-            '   并打开 chrome://extensions\n'
-            '2. 右上角开启「开发者模式」\n'
-            '3. 点「加载已解压的扩展程序」，在文件夹框 Ctrl+V 粘贴路径，回车\n'
-            '4. 若之前已加载过旧版，直接点该扩展卡片上的「刷新」图标即可\n'
-            '5. 刷新一次千川后台页面（不必重新登录），状态灯变「监控中」即生效\n\n'
-            '之后：\n'
-            '· 预警条每条命中任务旁都有「去改预算 →」，点它即可\n'
-            '  自动切到该直播间浏览器里监控的调控计划列表标签、保持最大化并圈选该任务行；\n'
-            '· 主面板选中行后点「去改预算 →」或双击行同样生效。')
+        """所有说明 / 关于已统一放到「⚙ 设置 → 使用说明」。"""
+        try:
+            self.open_settings('about')
+        except Exception:
+            pass
+
 
     def jump_and_mark(self, row, alert=None):
         """点击去改预算：关闭预警 → 登记指令（带监控标签 tab_id）→ 由该直播间的扩展
@@ -7505,8 +7577,9 @@ class App(tk.Tk):
         top.pack(fill='x')
         dot = tk.Label(top, text='●', font=(F_NUM, 9), fg=DIM, bg=SURFACE)
         dot.pack(side='left', padx=(0, 6))
-        live = tk.Label(top, text='—', font=(F_UI, 12, 'bold'), fg=TEXT, bg=SURFACE)
+        live = tk.Label(top, text='—', font=(F_UI, 12, 'bold'), fg=TEXT, bg=SURFACE, cursor='hand2')
         live.pack(side='left')
+        live.bind('<Button-1>', lambda e, k=key: self.rename_account(k))
         pill = tk.Label(top, text='', font=(F_UI, 8, 'bold'), fg=MUTED, bg=SURFACE2, padx=5, pady=1)
         pill.pack(side='left', padx=(8, 0))
         del_l = tk.Label(top, text='删除', font=(F_UI, 8), fg=DIM, bg=SURFACE,
@@ -7521,6 +7594,12 @@ class App(tk.Tk):
         set_l.bind('<Button-1>', lambda e, k=key: self.open_live_settings(k))
         set_l.bind('<Enter>', lambda e, w=set_l: w.configure(fg=TEXT))
         set_l.bind('<Leave>', lambda e, w=set_l: w.configure(fg=DIM))
+        ren_l = tk.Label(top, text='✎ 改名', font=(F_UI, 8), fg=BRAND_D, bg=SURFACE,
+                         padx=4, pady=1, cursor='hand2')
+        ren_l.pack(side='right')
+        ren_l.bind('<Button-1>', lambda e, k=key: self.rename_account(k))
+        ren_l.bind('<Enter>', lambda e, w=ren_l: w.configure(fg=BRAND))
+        ren_l.bind('<Leave>', lambda e, w=ren_l: w.configure(fg=BRAND_D))
         state = tk.Label(top, text='', font=(F_UI, 9), fg=MUTED, bg=SURFACE)
         state.pack(side='right', padx=(0, 8))
 
@@ -7578,14 +7657,14 @@ class App(tk.Tk):
         tasks_l.pack(side='right', padx=(0, 8))
         # 「开始监控」按钮：未打开 / 浏览器没开时显示（默认先不显示，由 _render_monitors 控制显隐）
         start_btn = tk.Label(bottom, text='▶ 开始监控', font=(F_UI, 9, 'bold'),
-                             fg='#FFFFFF', bg=ACCENT, padx=9, pady=2, cursor='hand2')
+                             fg='#FFFFFF', bg=BRAND, padx=9, pady=2, cursor='hand2')
         start_btn.bind('<Button-1>', lambda e, k=key: self.start_monitor(k))
-        start_btn.bind('<Enter>', lambda e, w=start_btn: w.configure(bg=ACCENT_D)
+        start_btn.bind('<Enter>', lambda e, w=start_btn: w.configure(bg=BRAND_D)
                        if str(w.cget('cursor')) == 'hand2' else None)
-        start_btn.bind('<Leave>', lambda e, w=start_btn: w.configure(bg=ACCENT)
+        start_btn.bind('<Leave>', lambda e, w=start_btn: w.configure(bg=BRAND)
                        if str(w.cget('cursor')) == 'hand2' else None)
         return {
-            'card': card, 'dot': dot, 'live': live, 'pill': pill, 'state': state,
+            'card': card, 'dot': dot, 'live': live, 'pill': pill, 'state': state, 'ren': ren_l,
             'acct': acct, 'mode': mode, 'aavid': aavid_l, 'bal': bal, 'day': day,
             'upd': upd, 'extv': extv, 'tasks': tasks_l, 'orange': orange_l, 'red': red_l,
             'start': start_btn, 'del': del_l,
@@ -7603,7 +7682,7 @@ class App(tk.Tk):
             if opening:
                 w['start'].configure(text='打开中…', bg=SURFACE2, fg=MUTED, cursor='watch')
             else:
-                w['start'].configure(text='▶ 开始监控', bg=ACCENT, fg='#FFFFFF', cursor='hand2')
+                w['start'].configure(text='▶ 开始监控', bg=BRAND, fg='#FFFFFF', cursor='hand2')
         else:
             if w['start'].winfo_manager():
                 w['start'].pack_forget()
@@ -7661,7 +7740,7 @@ class App(tk.Tk):
             sts = [str(lv.get('status') or '') for lv in lives]
             live_on = any(('直播中' in s) or ('正在直播' in s) for s in sts)
             if live_on:
-                w['pill'].configure(text=' 直播中 ', fg='#FFFFFF', bg=ACCENT)
+                w['pill'].configure(text=' 直播中 ', fg='#FFFFFF', bg=BRAND)
             elif lives:
                 w['pill'].configure(text=' ' + (sts[0] or '在投')[:6] + ' ', fg=MUTED, bg=SURFACE2)
             elif mon_paused:
@@ -8005,6 +8084,88 @@ class App(tk.Tk):
             pass
         return res['v']
 
+    def rename_account(self, key):
+        """v1.15.0：修改直播间名称（卡片标题 / 追投助手「目标账号」显示用；留空 = 恢复默认）。"""
+        with lock:
+            mon = store['monitors'].get(key)
+            if not mon:
+                return
+            cur_alias = str(mon.get('alias') or '')
+            default_name = mon_display(mon) if cur_alias else ''
+            # mon_display 在有 alias 时返回 alias；计算不带 alias 的默认名
+            mm2 = dict(mon); mm2['alias'] = ''
+            default_name = mon_display(mm2) or mon.get('name') or '未命名直播间'
+            aavid = str(mon.get('aavid') or '')
+        dlg = tk.Toplevel(self)
+        dlg.title('修改直播间名称')
+        try:
+            apply_icon(dlg)
+        except Exception:
+            pass
+        dlg.configure(bg=BG)
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        wrap = tk.Frame(dlg, bg=SURFACE)
+        wrap.pack(fill='both', expand=True, padx=22, pady=(18, 14))
+        tk.Label(wrap, text='修改直播间名称', font=(F_UI, 13, 'bold'), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        tk.Label(wrap, text='当前默认名称：%s%s' % (default_name, ('（户ID ' + aavid + '）') if aavid else ''),
+                 font=(F_UI, 9), fg=MUTED, bg=SURFACE).pack(anchor='w', pady=(4, 10))
+        tk.Label(wrap, text='新的直播间名称（卡片标题 / 追投助手目标账号都会同步；留空 = 恢复默认）',
+                 font=(F_UI, 9), fg=TEXT, bg=SURFACE).pack(anchor='w')
+        var = tk.StringVar(value=cur_alias or default_name)
+        ent = tk.Entry(wrap, textvariable=var, font=(F_UI, 11), width=42, bg=SURFACE2, fg=TEXT,
+                       relief='flat', highlightthickness=1, highlightbackground=LINE, highlightcolor=BRAND)
+        ent.pack(fill='x', pady=(6, 4), ipady=6)
+        err = tk.Label(wrap, text='', font=(F_UI, 8), fg=ACCENT_D, bg=SURFACE, anchor='w')
+        err.pack(fill='x')
+        row = tk.Frame(wrap, bg=SURFACE)
+        row.pack(fill='x', pady=(8, 0))
+        def _close():
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+        def _ok(_e=None):
+            val = re.sub(r'\s+', ' ', str(var.get() or '')).strip()[:24]
+            if val == default_name:
+                val = ''
+            with lock:
+                mon2 = store['monitors'].get(key)
+                if not mon2:
+                    _close(); return
+                mon2['alias'] = val
+            try:
+                save_snapshot()
+            except Exception:
+                pass
+            log('修改直播间名称：%s → %s' % (default_name, val or default_name))
+            _close()
+            try:
+                self.refresh()
+            except Exception:
+                pass
+            try:
+                win_asst = getattr(self, 'asst_win', None)
+                if win_asst is not None and win_asst.alive():
+                    win_asst.refresh_all()
+            except Exception:
+                pass
+            try:
+                request_report()
+            except Exception:
+                pass
+        _mini_btn(row, '取消', _close).pack(side='right')
+        _mini_btn(row, '保存名称', _ok, primary=True).pack(side='right', padx=(0, 8))
+        ent.bind('<Return>', _ok)
+        dlg.bind('<Escape>', lambda e: _close())
+        dlg.update_idletasks()
+        _center_popup(dlg, self, 470, max(220, dlg.winfo_reqheight() + 10))
+        try:
+            dlg.grab_set()
+            ent.focus_set(); ent.select_range(0, 'end')
+        except Exception:
+            pass
+
     def delete_account(self, key):
         with lock:
             mon = store['monitors'].get(key)
@@ -8336,8 +8497,7 @@ class App(tk.Tk):
                     write_crash_log('prune alert://n' + traceback.format_exc())
         try:
             self.acc_hint.configure(
-                text=('已保存 %d 个账号%s · 未打开的点「开始监控」即可'
-                      % (len(mons), ('（已删 %d 个，可在「＋ 添加账号」恢复）' % ndel) if ndel else '')))
+                text=('%d 个账号%s' % (len(mons), (' · 已删 %d' % ndel) if ndel else '')))
         except Exception:
             pass
 

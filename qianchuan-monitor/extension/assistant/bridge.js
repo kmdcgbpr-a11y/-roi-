@@ -13,10 +13,14 @@
 
   function D() { return root.QFDom; }
   function C() { return root.QFCore; }
+  var ACC_NOISE = { '任务名称': 1, '计划名称': 1, '素材': 1, '素材名称': 1, '状态': 1, '操作': 1, '账户': 1, '计划ID': 1, '任务ID': 1, '调控状态': 1, '投放管理': 1, '追投方式': 1 };
   function accInfo() {
     try {
       var a = D().detectAccount() || {};
-      return { name: String(a.name || ''), id: String(a.id || ''), key: String(a.key || a.id || a.name || '') };
+      var nm = String(a.name || '').replace(/\s+/g, ' ').trim();
+      // v1.15.0：列表页表头（如「任务名称」）可能被误当成店铺名，当作噪声丢弃，由软件按页面上报的户ID对应回主页直播间名称
+      if (ACC_NOISE[nm] || /^(任务名称|计划名称|素材|素材名称|状态|操作|账户|计划ID|任务ID)$/.test(nm)) nm = '';
+      return { name: nm, id: String(a.id || ''), key: String(a.key || a.id || a.name || '') };
     } catch (e) { return { name: '', id: '', key: '' }; }
   }
   function pageMeta(extra) {

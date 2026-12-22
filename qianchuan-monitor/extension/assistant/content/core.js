@@ -972,6 +972,10 @@
       click: pickExact(['调控点击次数', '点击次数', '点击'], /点击次数/, /率|成本|比/),
       status: pickExact(['调控状态', '投放状态', '计划状态', '任务状态', '状态'], /状态/, /审核|理由|原因/),
       created: pickExact(['创建时间'], /创建时间/, null),
+      // v1.15.0：计划原本的投放类型（放量 / 控成本追投）、优化目标（ROI / 出价）、追投时长，供右键「按原类型同名重建」使用
+      mode: pickExact(['追投方式', '追投类型', '投放方式', '投放类型'], /追投方式|追投类型|投放方式|投放类型/, /状态|时间|预算|设置/),
+      goal: pickExact(['优化目标', '转化目标'], /优化目标|转化目标/, /成本|ROI|率|状态|时间/),
+      duration: pickExact(['追投时长', '调控时长', '投放时长'], /追投时长|调控时长/, /时间|结束/),
       budget: pickExact(['调控预算(元)', '调控预算', '日预算', '预算'], /预算/, /占比/),
       bid: pickExact(['出价', '我的出价', '调控出价'], /出价/, /成本|目标|方式|类型|ROI|成交|订单|状态/),
       roi1h: pickExact(['1小时净成交ROI目标', '1小时ROI目标'], /1小时.*ROI|ROI.*1小时/, /成本|订单|实际|率/),
@@ -1006,7 +1010,10 @@
         actRoi: monitorNum(col.actRoi ? raw[col.actRoi] : ''),
         actRoi1h: monitorNum(col.actRoi1h ? raw[col.actRoi1h] : ''),
         statusText: col.status ? norm(raw[col.status]) : norm(fields.status || ''),
-        createdText: col.created ? norm(raw[col.created]) : ''
+        createdText: col.created ? norm(raw[col.created]) : '',
+        modeText: col.mode ? norm(raw[col.mode]) : norm(fields.chaseMode || fields.deliveryMode || ''),
+        goalText: col.goal ? norm(raw[col.goal]) : '',
+        durationText: col.duration ? norm(raw[col.duration]) : norm(fields.duration || '')
       });
     });
     return { col: col, rows: rows };

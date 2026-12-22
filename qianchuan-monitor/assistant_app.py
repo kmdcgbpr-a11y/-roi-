@@ -20,6 +20,20 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
 M = None   # 运行时由 open_center(app, monitor_module) 注入，指向 monitor 模块
+# 小清新界面色板（UI 方法直接引用；open_center 时与 monitor 模块同步）
+SURFACE = '#FFFFFF'
+LINE = '#D7ECE4'
+TEXT = '#1E3D35'
+MUTED = '#5D7F76'
+DIM = '#8FADA4'
+
+
+def _sync_theme(mod):
+    global SURFACE, LINE, TEXT, MUTED, DIM
+    for k in ('SURFACE', 'LINE', 'TEXT', 'MUTED', 'DIM'):
+        v = getattr(mod, k, None)
+        if isinstance(v, str) and v:
+            globals()[k] = v
 
 
 # ─────────────────────────── 默认配置 / 状态 ───────────────────────────
@@ -31,6 +45,8 @@ DEFAULT_SETTINGS = {
     'monitor': dict(DEFAULT_MONITOR),
     'autoReadMaterials': True, 'uncheckExtra': True,
     'taskNameTemplate': '{plan}', 'target_browser_id': '',
+    # v1.15.0：追投助手右上角「目标账号」= 主页某个直播间（账号键 + 浏览器），采样/采集/追投都定位到它
+    'target_monitor_key': '', 'target_acct': '',
 }
 MONITOR_LABELS = {'dead': '停流', 'slow': '变慢', 'normal': '正常', 'pending': '观察中',
                   'budget': '预算跑完', 'paused': '已暂停', 'review': '审核中', 'ended': '已结束'}
@@ -516,6 +532,9 @@ def _normalize_plan(p):
         'actRoi': nulln(p.get('actRoi')), 'actRoi1h': nulln(p.get('actRoi1h')),
         'gone': bool(p.get('gone')), 'goneAt': int(_numf(p.get('goneAt'), 0)),
         'delPlan': bool(p.get('delPlan')), 'marks': _norm_marks(p.get('marks')),
+        # v1.15.0：计划原本投放类型（放量 / 控成本追投）、优化目标、追投时长、所属主页直播间
+        'modeText': str(p.get('modeText') or '')[:60], 'goalText': str(p.get('goalText') or '')[:60],
+        'durationText': str(p.get('durationText') or '')[:60], 'monitorKey': str(p.get('monitorKey') or ''),
     }
 
 
@@ -529,6 +548,8 @@ def normalize_state(raw):
     st['settings']['uncheckExtra'] = sraw.get('uncheckExtra', True) is not False
     st['settings']['taskNameTemplate'] = str(sraw.get('taskNameTemplate') or '{plan}')[:80]
     st['settings']['target_browser_id'] = str(sraw.get('target_browser_id') or '')
+    st['settings']['target_monitor_key'] = str(sraw.get('target_monitor_key') or '')
+    st['settings']['target_acct'] = str(sraw.get('target_acct') or '')
     recs = raw.get('records') if isinstance(raw.get('records'), dict) else {}
     clean = {}
     for rid, r in recs.items():
@@ -589,11 +610,111 @@ def _acc_of(res):
     return key, name
 
 
-def merge_records(st, res, browser_id='', now_ms=None):
-    """采集合并：已记录 id 或同账户同名任务跳过（同名不二次收集），只收新增；返回新增记录 id 列表。"""
+PAGE_ACCOUNT_NOISE = {'任务名称', '计划名称', '素材', '素材名称', '状态', '操作', '账户', '计划ID', '任务ID',
+                      '调控状态', '投放管理', '追投方式', '计划', '任务'}
+
+
+def _page_acc_raw(res):
+    """桥返回的页面账户（QFDom.detectAccount）：(户ID, 店铺名, key)；表头等噪声名丢弃。"""
+    a = (res or {}).get('account') if isinstance((res or {}).get('account'), dict) else {}
+    pid = str(a.get('id') or '').strip()
+    key = str(a.get('key') or '').strip()
+    if not pid and key.startswith('id:'):
+        pid = key[3:]
+    if not pid and key.startswith('a:'):
+        pid = key[2:]
+    nm = norm(a.get('name') or '')
+    if nm in PAGE_ACCOUNT_NOISE:
+        nm = ''
+    return pid, nm, key
+
+
+def _find_monitor_for_page(m, bid, pid='', key=''):
+    """调用方需持 m.lock：按 浏览器 + 页面户ID / 账户键 匹配主页「直播间设置」的直播间。"""
+    aliases = set()
+    if pid:
+        aliases.update(['id:' + pid, 'a:' + pid])
+    if key:
+        aliases.add(key)
+    for k, mm in (m.store.get('monitors') or {}).items():
+        if not isinstance(mm, dict):
+            continue
+        if bid and str(mm.get('browser_id') or '') != str(bid):
+            continue
+        ma = str(mm.get('aavid') or '').strip()
+        mac = str(mm.get('acct') or '').strip()
+        if (pid and ma == pid) or (mac and mac in aliases):
+            return k, mm
+    return None
+
+
+def _migrate_account_names_locked(m, st, bid, new_ak, new_an, old_keys):
+    """调用方需持 m.lock：旧记录 / 队列 / 计划里页面上报的账户键（id:xxx / 店铺名）归并到主页直播间账号，
+    并同步最新直播间名称（主页改名后这里也立刻跟着变）。"""
+    olds = set(x for x in (old_keys or []) if x and x != new_ak)
+    for r in st['records'].values():
+        if not isinstance(r, dict):
+            continue
+        a = str(r.get('accountKey') or '')
+        same_b = (not bid) or (str(r.get('browserId') or '') in ('', str(bid)))
+        if a == new_ak or (a in olds and same_b):
+            r['accountKey'] = new_ak
+            r['accountName'] = new_an
+    for q in st['queue']:
+        if not isinstance(q, dict):
+            continue
+        a = str(q.get('accountKey') or '')
+        same_b = (not bid) or (not q.get('browserId')) or (str(q.get('browserId')) == str(bid))
+        if a == new_ak or (a in olds and same_b):
+            q['accountKey'] = new_ak
+            q['accountName'] = new_an
+    for p in st['monitor']['plans'].values():
+        if not isinstance(p, dict):
+            continue
+        a = str(p.get('accountKey') or '')
+        same_b = (not bid) or (str(p.get('browserId') or '') == str(bid))
+        if a == new_ak or (a in olds and same_b):
+            p['accountKey'] = new_ak
+            p['accountName'] = new_an
+
+
+def _resolve_page_account_locked(m, res, browser_id, st):
+    """调用方需持 m.lock：把页面识别到的账户对应回主页直播间（同浏览器 + 同户ID/账户键）。
+    返回 (accountKey, accountName, monitorKey)。找不到对应直播间时退回页面本身（a:<户ID> / name:<店铺名>）。"""
+    pid, pnm, pkey = _page_acc_raw(res)
+    hit = _find_monitor_for_page(m, browser_id, pid, pkey)
+    if hit:
+        mk, mm = hit
+        try:
+            an = (m.mon_display(mm) or '').strip()
+        except Exception:
+            an = ''
+        an = an or pnm or ('账户 ' + (pid[-4:] if pid else str(mk)[-4:]))
+        ak = str(mm.get('acct') or '').strip() or ('a:' + pid if pid else pkey or 'unknown')
+        ma = str(mm.get('aavid') or '').strip()
+        aliases = [pkey]
+        if pid:
+            aliases += ['id:' + pid, 'a:' + pid]
+        if ma:
+            aliases += ['id:' + ma, 'a:' + ma]
+        _migrate_account_names_locked(m, st, browser_id, ak, an, aliases)
+        return ak, an, mk
+    if pid:
+        return 'a:' + pid, pnm or ('账户 ' + pid[-4:]), ''
+    if pnm:
+        return 'name:' + pnm, pnm, ''
+    return pkey or 'unknown', pnm or '未识别账户', ''
+
+
+def merge_records(st, res, browser_id='', now_ms=None, acc=None):
+    """采集合并：已记录 id 或同账户同名任务跳过（同名不二次收集），只收新增；返回新增记录 id 列表。
+    acc=(accountKey, accountName) 时用主页直播间账号（按页面户ID对应），否则用页面识别结果。"""
     now = now_ms or _now_ms()
     records = res.get('records') if isinstance(res.get('records'), list) else []
-    ak, an = _acc_of(res)
+    if isinstance(acc, (tuple, list)) and len(acc) >= 2 and acc[0]:
+        ak, an = str(acc[0]), str(acc[1] or '未识别账户')
+    else:
+        ak, an = _acc_of(res)
     by_name = {}
     for rid, r in st['records'].items():
         k = name_key(r.get('name'))
@@ -612,7 +733,7 @@ def merge_records(st, res, browser_id='', now_ms=None):
             skipped.append(rid); continue
         fields = r.get('fields') if isinstance(r.get('fields'), dict) else {}
         keep_fields = {k: fields.get(k) for k in ('budget', 'bid', 'roi', 'roi1h', 'duration', 'schedule', 'status',
-                                                   'deliveryMode', 'conversionGoal', 'targeting', 'group', 'planId', 'materialsText') if k in fields}
+                                                   'deliveryMode', 'conversionGoal', 'chaseMode', 'targeting', 'group', 'planId', 'materialsText') if k in fields}
         rec = {
             'id': rid, 'planId': str(r.get('planId') or ''), 'name': str(r.get('name') or '')[:120],
             'materialIds': [str(x) for x in (r.get('materialIds') or [])][:300],
@@ -810,41 +931,89 @@ def _win(app):
     return None
 
 
-def browsers(m):
+def accounts(m):
+    """主页已保存的直播间（= 追投助手的「账号」）：名称可改、各自绑定直播间网址、各自勾选监控网页。"""
     out = []
-    seen = set()
     with m.lock:
-        for key, mon in m.store.get('monitors', {}).items():
-            bid = str(mon.get('browser_id') or '')
-            if not bid or bid in seen:
+        for key, mon in (m.store.get('monitors') or {}).items():
+            if not isinstance(mon, dict):
                 continue
-            seen.add(bid)
+            bid = str(mon.get('browser_id') or '')
             try:
                 label = m.mon_display(mon) or '未命名直播间'
-                prof = str(mon.get('profile_name') or '') or ('浏览器 ' + bid[-6:])
-                online = m.mon_is_online(mon)
             except Exception:
-                label, prof, online = '直播间', '浏览器', False
-            out.append({'bid': bid, 'key': key, 'label': label, 'profile': prof, 'online': bool(online),
-                        'ext': str(mon.get('ext_ver') or '')})
+                label = '未命名直播间'
+            try:
+                online = bool(m.mon_is_online(mon))
+            except Exception:
+                online = False
+            bind = str(mon.get('bind_url') or '').strip()
+            mon_url = str(mon.get('monitor_url') or '').strip()
+            out.append({'key': key, 'bid': bid, 'acct': str(mon.get('acct') or ''),
+                        'aavid': str(mon.get('aavid') or ''), 'label': label,
+                        'profile': str(mon.get('profile_name') or '') or ('浏览器 ' + (bid[-6:] or '-')),
+                        'online': online, 'ext': str(mon.get('ext_ver') or ''),
+                        'bound_url': bind, 'monitor_url': mon_url, 'url': bind or mon_url,
+                        'has_bind': bool(bind), 'ticks': list(mon.get('mon_urls') or [])})
     out.sort(key=lambda x: (0 if x['online'] else 1, x['label']))
     return out
 
 
+def browsers(m):
+    """兼容旧接口：每个浏览器一条（若有多个账号，取排序后的第一个）。"""
+    out = []
+    seen = set()
+    for a in accounts(m):
+        bid = a['bid']
+        if not bid or bid in seen:
+            continue
+        seen.add(bid)
+        out.append({'bid': bid, 'key': a['key'], 'label': a['label'], 'profile': a['profile'],
+                    'online': a['online'], 'ext': a['ext']})
+    return out
+
+
+def _target_from_list(accs, want_key, want_acct, want_bid):
+    """按设置选目标账号：优先指定直播间（target_monitor_key），其次旧设置 target_browser_id / target_acct。"""
+    for a in accs:
+        if want_key and a['key'] == want_key and a['online']:
+            return a
+    for a in accs:
+        if want_acct and a['acct'] == want_acct and (not want_bid or a['bid'] == want_bid) and a['online']:
+            return a
+    for a in accs:
+        if want_bid and a['bid'] == want_bid and a['online']:
+            return a
+    if want_key:
+        for a in accs:
+            if a['key'] == want_key:
+                return a                      # 指定账号当前离线：仍返回它，由调用方提示离线
+    for a in accs:
+        if a['online']:
+            return a
+    return accs[0] if accs else None
+
+
+def target_account(m):
+    """当前「目标账号」（主页直播间）：返回 accounts() 里的一项或 None。"""
+    try:
+        with m.lock:
+            st = _st(m)
+            s = dict(st['settings'])
+    except Exception:
+        s = {}
+    return _target_from_list(accounts(m), str(s.get('target_monitor_key') or ''),
+                             str(s.get('target_acct') or ''), str(s.get('target_browser_id') or ''))
+
+
 def pick_browser(m):
-    """自动采样 / 默认目标浏览器：设置里选的目标浏览器（在线时），否则第一个在线的浏览器。"""
-    bs = browsers(m)
-    if not bs:
-        return ''
-    with m.lock:
-        st = _st(m)
-        want = str(st['settings'].get('target_browser_id') or '')
-    for b in bs:
-        if b['bid'] == want and b['online']:
-            return want
-    for b in bs:
-        if b['online']:
-            return b['bid']
+    """兼容旧接口：默认目标账号所在浏览器（在线时），否则第一个在线账号的浏览器。"""
+    t = target_account(m)
+    if t and t.get('online') and t.get('bid'):
+        return t['bid']
+    for a in accounts(m):
+        if a.get('online'):
+            return a['bid']
     return ''
 
 
@@ -915,12 +1084,10 @@ def _find_record_id(st, name, ak, browser_id=''):
 def apply_monitor_sample(m, res, browser_id='', now_ms=None):
     """把扩展桥返回的一次列表采样（monitorSample.rows）并进监控状态并逐条判定（移植自同事 panel.monSample）。"""
     now = now_ms or _now_ms()
-    acc = res.get('account') if isinstance(res.get('account'), dict) else {}
-    ak = str(acc.get('key') or acc.get('id') or acc.get('name') or 'unknown')
-    an = str(acc.get('name') or '') or ('账户 ' + ak[-6:])
     rows = res.get('rows') if isinstance(res.get('rows'), list) else []
     with m.lock:
         st = _st(m)
+        ak, an, mon_key = _resolve_page_account_locked(m, res, browser_id, st)
         cfg = mon_config(st['settings']['monitor'])
         plans = st['monitor']['plans']
         alerted = []
@@ -939,7 +1106,8 @@ def apply_monitor_sample(m, res, browser_id='', now_ms=None):
             p = plans.get(key)
             if not p:
                 p = _normalize_plan({'k': key, 'id': pid, 'name': name, 'accountKey': ak, 'accountName': an,
-                                     'browserId': browser_id, 'firstAt': now, 'pts': [], 'st': 'pending', 'stAt': now})
+                                     'browserId': browser_id, 'monitorKey': mon_key,
+                                     'firstAt': now, 'pts': [], 'st': 'pending', 'stAt': now})
             if p.get('gone'):
                 # 之前消失被判暂停的计划又出现在列表里：恢复监控
                 p['gone'] = False
@@ -950,6 +1118,8 @@ def apply_monitor_sample(m, res, browser_id='', now_ms=None):
             p['accountKey'] = ak
             p['accountName'] = an
             p['browserId'] = browser_id
+            if mon_key:
+                p['monitorKey'] = mon_key
             prev = {'bid': p.get('lastBid'), 'roi': p.get('lastRoi'), 'roi1h': p.get('lastRoi1h'),
                     'budget': (p.get('budget') if _numf(p.get('budget'), 0) > 0 else None)}
             nxt = {'bid': row.get('bid'), 'roi': row.get('roi'), 'roi1h': row.get('roi1h'),
@@ -969,6 +1139,10 @@ def apply_monitor_sample(m, res, browser_id='', now_ms=None):
                 p['budget'] = _numf(row.get('budget'), 0)
             if row.get('statusText'):
                 p['statusText'] = str(row.get('statusText'))
+            for fld in ('modeText', 'goalText', 'durationText'):
+                fv = str(row.get(fld) or '').strip()
+                if fv:
+                    p[fld] = fv[:60]
             born = mon_born_ms(row.get('createdText'), now)
             if born:
                 p['bornAt'] = born
@@ -1090,6 +1264,9 @@ def handle_asst_result(app, payload, m):
                     st = _st(m)
                     st['lastSampleAt'] = now
                     if payload.get('tab_id') is not None:
+                        # v1.15.0：同一个浏览器可能有多个直播间账号，各自记住自己的采样标签
+                        tkey = pend.get('monitor') or bid
+                        st['sampleTab'][tkey] = int(payload.get('tab_id'))
                         st['sampleTab'][bid] = int(payload.get('tab_id'))
                     counts = {'dead': 0, 'slow': 0, 'pending': 0, 'normal': 0}
                     for pp in st['monitor']['plans'].values():
@@ -1153,10 +1330,13 @@ def handle_asst_result(app, payload, m):
                 return
             with m.lock:
                 st = _st(m)
-                merged = merge_records(st, res, bid, now)
+                # v1.15.0：按页面上报的户ID对应回主页直播间（账号），记录归到这个直播间名下
+                ak0, an0, mk0 = _resolve_page_account_locked(m, res, bid, st)
+                merged = merge_records(st, res, bid, now, acc=(ak0, an0))
                 st['lastScan'] = {'at': now, 'url': (res.get('page') or {}).get('url'), 'title': (res.get('page') or {}).get('title'),
                                   'headers': res.get('headers') or [], 'parsed': len(res.get('records') or []),
-                                  'added': len(merged['added']), 'skipped': len(merged['skipped']), 'error': ''}
+                                  'added': len(merged['added']), 'skipped': len(merged['skipped']),
+                                  'account': an0, 'accountKey': ak0, 'error': ''}
                 targets = []
                 for rid in merged['added']:
                     rec = st['records'][rid]
@@ -1164,15 +1344,16 @@ def handle_asst_result(app, payload, m):
                         targets.append({'id': rid, 'planId': rec.get('planId') or '', 'name': rec.get('name') or '',
                                         'materialCount': rec.get('materialCount') or 0})
                 auto_read = bool(st['settings'].get('autoReadMaterials', True)) and bool(targets)
-            _log(m, 'ok', '采集当前页', '解析 %d 条，新增 %d 条，跳过已记录/同名 %d 条；表头：%s' % (
-                len(res.get('records') or []), len(merged['added']), len(merged['skipped']),
+            _log(m, 'ok', '采集当前页', '账号「%s」解析 %d 条，新增 %d 条，跳过已记录/同名 %d 条；表头：%s' % (
+                an0, len(res.get('records') or []), len(merged['added']), len(merged['skipped']),
                 ' / '.join(str(x) for x in (res.get('headers') or [])[:8])))
             if win:
-                win.refresh_records(); win.refresh_monitor()
-                win.set_status('采集完成：新增 %d 条，跳过 %d 条' % (len(merged['added']), len(merged['skipped'])))
+                win.refresh_browsers(); win.refresh_records(); win.refresh_monitor()
+                win.set_status('采集完成（账号「%s」）：新增 %d 条，跳过 %d 条' % (an0, len(merged['added']), len(merged['skipped'])))
             m.save_snapshot()
             if auto_read:
-                _run_materials(m, targets, bid, kind='scanMaterials', max_ms=60000 + 5000 * len(targets))
+                _run_materials(m, targets, bid, kind='scanMaterials', max_ms=60000 + 5000 * len(targets),
+                               acct=str(pend.get('acct') or ''), mkey=str(pend.get('monitor') or ''))
                 if win:
                     win.set_status('采集完成：新增 %d 条；正在逐行读取素材ID（%d 条）…' % (len(merged['added']), len(targets)))
             return
@@ -1283,47 +1464,44 @@ def _err_text(err, default='操作失败'):
 
 # ─────────────────────────── 软件主动发起的请求 ───────────────────────────
 def request_monitor_sample(app, m, manual=True, bid=None, label=None):
+    """对「目标账号」在其勾选的监控网页上后台只读采样（手动 / 自动联动）。"""
     with m.lock:
         st = _st(m)
         enabled = bool(st['settings']['monitor'].get('enabled', True))
-        want = str(st['settings'].get('target_browser_id') or '')
-        cand = []
-        for key, mon in m.store.get('monitors', {}).items():
-            b = str(mon.get('browser_id') or '')
-            if not b:
-                continue
-            try:
-                on = bool(m.mon_is_online(mon)); lbl = m.mon_display(mon) or ''
-            except Exception:
-                on, lbl = False, ''
-            cand.append((b, on, lbl))
+        settings = dict(st['settings'])
     if not enabled and not manual:
         return None
-    if not bid:
-        for b, on, lbl in cand:
-            if on and b == want:
-                bid, label = b, lbl
-                break
-        if not bid:
-            for b, on, lbl in cand:
-                if on:
-                    bid, label = b, lbl
-                    break
-    if not bid:
+    accs = accounts(m)
+    tgt = None
+    if bid:
+        tgt = next((a for a in accs if a['bid'] == str(bid)), None)
+    if tgt is None:
+        tgt = _target_from_list(accs, str(settings.get('target_monitor_key') or ''),
+                                str(settings.get('target_acct') or ''), str(settings.get('target_browser_id') or ''))
+    if tgt is not None and not tgt['online']:
+        alt = next((a for a in accs if a['online']), None)
+        if alt is not None:
+            tgt = alt
+    if tgt is None or not tgt['online']:
         if manual:
-            _log(m, 'warn', '流速采样未发送', '没有在线的直播间浏览器')
+            _log(m, 'warn', '流速采样未发送', '目标账号的浏览器不在线')
             w = _win(app)
             if w:
-                w.set_status('没有在线的直播间浏览器（请先打开千川页面并确认扩展在线）', warn=True)
+                w.set_status('目标账号「%s」的浏览器不在线，无法采样' % ((tgt or {}).get('label') or '—'), warn=True)
         return None
+    bid = tgt['bid']; label = tgt['label']; mkey = tgt['key']
     with m.lock:
         st = _st(m)
-        tab_id = None if manual else (st.get('sampleTab') or {}).get(bid)
+        sp = st.get('sampleTab') or {}
+        tab_id = None if manual else (sp.get(mkey) if sp.get(mkey) is not None else sp.get(bid))
         if tab_id is not None:
             tab_id = int(tab_id)
-    call_args = {'prefer_active': True} if manual else {}
+    call_args = {'acct': tgt['acct'], 'monitor': mkey, 'bound_url': tgt['bound_url']}
+    if manual:
+        call_args['prefer_active'] = True
     rid, msg = enqueue_run(m, 'monitorSample', call_args, browser_id=bid, tab_id=tab_id, kind='monitorSample',
-                           meta={'label': label or ''}, manual=manual, max_ms=30000)
+                           meta={'label': label or '', 'monitor': mkey, 'acct': tgt['acct']},
+                           manual=manual, max_ms=30000)
     if rid is None:
         if manual:
             _log(m, 'warn', '流速采样未发送', msg)
@@ -1333,12 +1511,37 @@ def request_monitor_sample(app, m, manual=True, bid=None, label=None):
         return None
     w = _win(app)
     if w and manual:
-        w.set_status('已请求采样千川追投列表页…（后台读取，不切换当前页面；%s）' % (label or '浏览器'))
+        w.set_status('已请求在目标账号「%s」勾选的监控网页采样…（后台读取，不切换当前页面）' % (label or ''))
     return rid
 
+
+def _live_target(m, browser_id=None):
+    """取执行指令的目标账号：优先指定浏览器 bd 对应账号，否则当前「目标账号」。离线返回 (tgt, error_msg)。"""
+    tgt = None
+    if browser_id:
+        tgt = next((a for a in accounts(m) if a['bid'] == str(browser_id)), None)
+    if tgt is None:
+        tgt = target_account(m)
+    if tgt is None:
+        return None, '没有已保存的直播间账号（请先在主页打开千川调控页让软件识别直播间）'
+    if not tgt.get('online'):
+        return tgt, '目标账号「%s」的浏览器不在线（请先打开该直播间的浏览器 / 千川页面）' % (tgt.get('label') or '—')
+    return tgt, ''
+
+
 def request_scan_page(app, m, manual=True, browser_id=None):
-    bid = browser_id or pick_browser(m)
-    rid, msg = enqueue_run(m, 'scanPage', {'settings': {}}, browser_id=bid, kind='scanPage', manual=manual, max_ms=60000)
+    tgt, emsg = _live_target(m, browser_id)
+    if emsg:
+        _log(m, 'warn', '采集未发送', emsg)
+        w = _win(app)
+        if w:
+            w.set_status(emsg, warn=True)
+        return None
+    bid = tgt['bid']
+    args = {'settings': {}, 'prefer_active': True, 'acct': tgt['acct'], 'monitor': tgt['key'], 'bound_url': tgt['bound_url']}
+    rid, msg = enqueue_run(m, 'scanPage', args, browser_id=bid, kind='scanPage',
+                           meta={'label': tgt['label'], 'monitor': tgt['key'], 'acct': tgt['acct']},
+                           manual=manual, max_ms=60000)
     if rid is None:
         _log(m, 'warn', '采集未发送', msg)
         w = _win(app)
@@ -1347,13 +1550,16 @@ def request_scan_page(app, m, manual=True, browser_id=None):
         return None
     w = _win(app)
     if w:
-        w.set_status('正在读取当前千川任务/计划列表页…')
+        w.set_status('正在读取目标账号「%s」勾选网页上的任务/计划列表…' % (tgt['label'] or ''))
     return rid
 
 
-def _run_materials(m, targets, bid, kind='scanMaterials', max_ms=120000):
-    rid, msg = enqueue_run(m, 'scanWithMaterials', {'settings': {}, 'targets': targets, 'timeout': 1400, 'apiMs': 120},
-                           browser_id=bid, kind=kind, manual=True, max_ms=max_ms)
+def _run_materials(m, targets, bid, kind='scanMaterials', max_ms=120000, acct='', mkey='', bound=''):
+    args = {'settings': {}, 'targets': targets, 'timeout': 1400, 'apiMs': 120}
+    if acct:
+        args.update({'acct': acct, 'monitor': mkey, 'bound_url': bound})
+    rid, msg = enqueue_run(m, 'scanWithMaterials', args, browser_id=bid, kind=kind, manual=True, max_ms=max_ms,
+                           meta={'monitor': mkey, 'acct': acct})
     if rid is None:
         _log(m, 'warn', '读取素材ID未发送', msg)
     return rid
@@ -1378,11 +1584,18 @@ def request_materials(app, m, rec_ids=None, manual=True):
         if w:
             w.set_status('没有需要读取素材ID的任务（缺少素材的行已在记录里，或没有记录）', warn=True)
         return None
-    bid = pick_browser(m)
-    req = _run_materials(m, targets, bid, kind='scanMaterials', max_ms=min(300000, 60000 + 5000 * len(targets)))
+    tgt, emsg = _live_target(m)
+    if emsg:
+        _log(m, 'warn', '读取素材ID未发送', emsg)
+        w = _win(app)
+        if w:
+            w.set_status(emsg, warn=True)
+        return None
+    req = _run_materials(m, targets, tgt['bid'], kind='scanMaterials', max_ms=min(300000, 60000 + 5000 * len(targets)),
+                         acct=tgt['acct'], mkey=tgt['key'], bound=tgt['bound_url'])
     w = _win(app)
     if req and w:
-        w.set_status('正在逐行悬停素材列读取素材ID（%d 条）…' % len(targets))
+        w.set_status('正在目标账号「%s」逐行读取素材ID（%d 条）…' % (tgt['label'], len(targets)))
     return req
 
 
@@ -1400,20 +1613,27 @@ def request_check_materials(app, m, rec_id, manual=True):
         if w:
             w.set_status('这条任务记录还没有素材ID：先到任务列表页采集，或点「读取素材ID」', warn=True)
         return None
-    bid = pick_browser(m)
-    rid, msg = enqueue_run(m, 'checkMaterials',
-                           {'targetIds': targets, 'uncheckExtra': uncheck}, browser_id=bid,
-                           kind='checkMaterials', meta={'label': name}, manual=manual, max_ms=min(240000, 60000 + 4000 * len(targets)))
+    tgt, emsg = _live_target(m)
+    if emsg:
+        _log(m, 'warn', '按素材ID勾选素材未发送', emsg)
+        w = _win(app)
+        if w:
+            w.set_status(emsg, warn=True)
+        return None
+    args = {'targetIds': targets, 'uncheckExtra': uncheck, 'acct': tgt['acct'], 'monitor': tgt['key'], 'bound_url': tgt['bound_url']}
+    rid, msg = enqueue_run(m, 'checkMaterials', args, browser_id=tgt['bid'],
+                           kind='checkMaterials', meta={'label': name, 'monitor': tgt['key'], 'acct': tgt['acct']},
+                           manual=manual, max_ms=min(240000, 60000 + 4000 * len(targets)))
     if rid is None:
         w = _win(app)
         if w:
             w.set_status(msg, warn=True)
         _log(m, 'warn', '按素材ID勾选素材未发送', msg)
         return None
-    _log(m, 'info', '按素材ID勾选素材 · 已发送指令', name + '（%d 个目标素材ID）' % len(targets))
+    _log(m, 'info', '按素材ID勾选素材 · 已发送指令', '%s（目标账号：%s，%d 个目标素材ID）' % (name, tgt['label'], len(targets)))
     w = _win(app)
     if w:
-        w.set_status('已请求在素材页按素材ID逐个勾选：%s（%d 个）…' % (name[:24], len(targets)))
+        w.set_status('已请求在目标账号「%s」的素材页按素材ID逐个勾选：%s（%d 个）…' % (tgt['label'], name[:24], len(targets)))
     return rid
 
 
@@ -1429,15 +1649,41 @@ def request_queue_run(app, m, qid):
                 w.set_status('这条队列项正在执行中，请等它完成…', warn=True)
             return None
         rec = st['records'].get(q.get('recordId'))
-        targets = list((rec or {}).get('materialIds') or [])
+        targets = list(q.get('materialIds') or (rec or {}).get('materialIds') or [])
         uncheck = bool(st['settings'].get('uncheckExtra', True))
+        q_acct = str(q.get('accountKey') or '')
         args = {'targetIds': targets, 'mode': q.get('mode') or 'cost',
                 'optimize': q.get('optimize') or ('roi' if (q.get('mode') or 'cost') == 'cost' else ''),
                 'values': q.get('values') or {}, 'uncheckExtra': uncheck}
-        q['status'] = 'filling'; q['updatedAt'] = _now_ms(); q['note'] = '正在页面勾选素材 / 填追投弹窗…'
         name = q.get('name') or qid
-    bid = pick_browser(m)
-    rid, msg = enqueue_run(m, 'invest', args, browser_id=bid, kind='invest', meta={'qid': qid, 'label': name},
+    # 队列项属于哪个账号就在哪个账号上执行；旧数据映射不到时退回当前目标账号
+    accs = accounts(m)
+    tgt = None
+    if q_acct:
+        tgt = next((a for a in accs if a['acct'] == q_acct and a['online']), None)
+        if tgt is None and q_acct.startswith(('a:', 'id:')):
+            pid = q_acct.split(':', 1)[1]
+            tgt = next((a for a in accs if a['aavid'] == pid and a['online']), None)
+    if tgt is None:
+        tgt, emsg = _live_target(m)
+    else:
+        emsg = ''
+    if emsg or tgt is None:
+        msg = emsg or '没有可用的目标账号'
+        with m.lock:
+            if q is not None:
+                q['status'] = 'pending'; q['note'] = msg
+        _log(m, 'warn', '追投队列执行未发送', msg)
+        w = _win(app)
+        if w:
+            w.refresh_queue(); w.set_status(msg, warn=True)
+        return None
+    args.update({'acct': tgt['acct'], 'monitor': tgt['key'], 'bound_url': tgt['bound_url']})
+    with m.lock:
+        if q is not None:
+            q['status'] = 'filling'; q['updatedAt'] = _now_ms(); q['note'] = '正在页面勾选素材 / 填追投弹窗…'
+    rid, msg = enqueue_run(m, 'invest', args, browser_id=tgt['bid'], kind='invest',
+                           meta={'qid': qid, 'label': name, 'monitor': tgt['key'], 'acct': tgt['acct']},
                            manual=True, max_ms=240000)
     if rid is None:
         with m.lock:
@@ -1448,12 +1694,12 @@ def request_queue_run(app, m, qid):
         if w:
             w.refresh_queue(); w.set_status(msg, warn=True)
         return None
-    _log(m, 'info', '追投队列开始执行（不会自动提交）', '%s · %s' % (
-        name, '放量追投' if args['mode'] == 'volume' else ('控成本·' + ('ROI' if args['optimize'] == 'roi' else '出价'))))
+    _log(m, 'info', '追投队列开始执行（不会自动提交）', '%s · 账号 %s · %s' % (
+        name, tgt['label'], '放量追投' if args['mode'] == 'volume' else ('控成本·' + ('ROI' if args['optimize'] == 'roi' else '出价'))))
     w = _win(app)
     if w:
         w.refresh_queue()
-        w.set_status('已请求在页面执行：%s（自动勾选素材 → 点追投 → 填数；绝不点提交）…' % name[:24])
+        w.set_status('已请求在目标账号「%s」执行：%s（自动勾选素材 → 点追投 → 填数；绝不点提交）…' % (tgt['label'], name[:24]))
     m.save_snapshot()
     return rid
 
@@ -1492,7 +1738,7 @@ def _after_cycle_sample(app, m, bid, sample_ok):
 
 def auto_tick(app, m):
     """主界面每 1 秒调用一次：每 5 分钟（intervalSec，默认 300）一个联动周期 —
-       先让目标浏览器在后台只读采样追投任务/计划列表页（不切标签、不刷新）；
+       先让「目标账号」在其勾选的监控网页上后台只读采样追投任务/计划列表页（不切标签、不刷新）；
        采样完成后（_after_cycle_sample）再触发原本的 5 分钟刷新一次调控页并采集。
        监控关闭时仍按 5 分钟刷新调控页。"""
     try:
@@ -1522,28 +1768,8 @@ def auto_tick(app, m):
             if enable:
                 st['cyclePending'] = True
                 st['cyclePendingAt'] = int(now * 1000)
-            want = str(st['settings'].get('target_browser_id') or '')
-            bids = []
-            labels = {}
-            for _k, mon in m.store.get('monitors', {}).items():
-                b = str(mon.get('browser_id') or '')
-                if b and m.mon_is_online(mon):
-                    if b not in bids:
-                        bids.append(b)
-                    try:
-                        labels.setdefault(b, m.mon_display(mon) or '')
-                    except Exception:
-                        pass
-            bid = want if want in bids else (bids[0] if bids else '')
-            tab_id = (st.get('sampleTab') or {}).get(bid) if bid else None
-            if tab_id is not None:
-                tab_id = int(tab_id)
-            if not enable:
+            else:
                 st['cyclePending'] = False
-        if not bid:
-            with m.lock:
-                _st(m)['cyclePending'] = False
-            return
         if not enable:
             # 计划监控关闭：依然每 5 分钟刷新一次调控页（原行为）
             try:
@@ -1553,8 +1779,27 @@ def auto_tick(app, m):
             with m.lock:
                 _st(m)['lastRefreshAt'] = now
             return
-        rid, msg = enqueue_run(m, 'monitorSample', {}, browser_id=bid, tab_id=tab_id, kind='monitorSample',
-                               meta={'label': labels.get(bid, ''), 'cycle': True}, manual=False, max_ms=30000)
+        tgt = target_account(m)
+        accs = accounts(m)
+        if tgt is not None and not tgt.get('online'):
+            alt = next((a for a in accs if a.get('online')), None)
+            if alt is not None:
+                tgt = alt
+        if tgt is None or not tgt.get('online'):
+            with m.lock:
+                _st(m)['cyclePending'] = False
+            return
+        with m.lock:
+            st = _st(m)
+            sp = st.get('sampleTab') or {}
+            tab_id = sp.get(tgt['key']) if sp.get(tgt['key']) is not None else sp.get(tgt['bid'])
+            if tab_id is not None:
+                tab_id = int(tab_id)
+        rid, msg = enqueue_run(m, 'monitorSample',
+                               {'acct': tgt['acct'], 'monitor': tgt['key'], 'bound_url': tgt['bound_url']},
+                               browser_id=tgt['bid'], tab_id=tab_id, kind='monitorSample',
+                               meta={'label': tgt['label'], 'cycle': True, 'monitor': tgt['key'], 'acct': tgt['acct']},
+                               manual=False, max_ms=30000)
         if rid is None:
             with m.lock:
                 _st(m)['cyclePending'] = False
@@ -1569,6 +1814,7 @@ def auto_tick(app, m):
         except Exception:
             pass
 
+
 def export_monitor_csv(st, path):
     rows = sorted(st['monitor']['plans'].values(), key=lambda p: (0 if not (p.get('muted') or p.get('replacedBy')) else 9, mon_rank(p.get('st'))))
     with io.open(path, 'w', encoding='utf-8-sig', newline='') as f:
@@ -1582,6 +1828,103 @@ def export_monitor_csv(st, path):
                         p.get('actRoi') if p.get('actRoi') is not None else '', p.get('note') or ''])
     return len(rows)
 
+
+
+# ─────────────────────────── 计划重建（同名同类型同值）/ 删除（仅监控列表） ───────────────────────────
+def plan_rebuild_kind(p):
+    """按计划原本的投放类型判断重建方式：(mode, optimize)。
+    放量 → volume；控成本 + ROI目标 → cost/roi；控成本 + 出价 → cost/bid。
+    优先看页面的「追投方式 / 优化目标」列，没有该列时按采样到的 ROI / 出价数值判断。"""
+    p = p or {}
+    mt = (str(p.get('modeText') or '') + ' ' + str(p.get('goalText') or '')).lower()
+
+    def has(v):
+        return v is not None and clean_number(numstr(v)) != ''
+    roi = has(p.get('lastRoi')) or has(p.get('lastRoi1h'))
+    bid = has(p.get('lastBid'))
+    if '放量' in mt:
+        return 'volume', ''
+    if '控成本' in mt:
+        if 'roi' in mt:
+            return 'cost', 'roi'
+        if '出价' in mt:
+            return 'cost', 'bid'
+        if roi and not bid:
+            return 'cost', 'roi'
+        if bid and not roi:
+            return 'cost', 'bid'
+        if roi:
+            return 'cost', 'roi'
+        if bid:
+            return 'cost', 'bid'
+        return 'cost', 'roi'
+    # 没有「追投方式」列：ROI → 控成本ROI；只有出价 → 控成本出价；两者都没有 → 放量
+    if roi:
+        return 'cost', 'roi'
+    if bid:
+        return 'cost', 'bid'
+    return 'volume', ''
+
+
+def rebuild_plan(m, key, task_name=None):
+    """按计划原本的 放量 / 控成本ROI / 控成本出价 + 原计划名称、原预算 / ROI / 出价 / 时长 生成追投队列项（同名同值）。
+    只加入追投队列，不自动执行、不自动提交。返回 (queue_item, err)。"""
+    with m.lock:
+        st = _st(m)
+        p = st['monitor']['plans'].get(key)
+        if not p:
+            return None, '找不到这条计划（可能已从监控列表删除）'
+        mode, opt = plan_rebuild_kind(p)
+        budget = _numf(p.get('budget'), 0.0)
+        roi = p.get('lastRoi') if p.get('lastRoi') is not None else p.get('lastRoi1h')
+        roi1h = p.get('lastRoi1h') if p.get('lastRoi1h') is not None else p.get('lastRoi')
+        bid = p.get('lastBid')
+        md = re.search(r'\d+(?:\.\d+)?', str(p.get('durationText') or ''))
+        duration = md.group(0) if md else ''
+        fields = {'budget': numstr(budget) if budget > 0 else '',
+                  'bid': numstr(bid) if bid is not None else '',
+                  'roi': numstr(roi) if roi is not None else '',
+                  'roi1h': numstr(roi1h) if roi1h is not None else '',
+                  'duration': duration, 'chaseMode': p.get('modeText') or '', 'goal': p.get('goalText') or ''}
+        rec = {'id': 'plan:' + str(key), 'planId': p.get('id') or '', 'name': p.get('name') or '',
+               'accountKey': p.get('accountKey') or 'unknown', 'accountName': p.get('accountName') or '',
+               'browserId': p.get('browserId') or '', 'fields': fields, 'materialIds': [], 'materialCount': 0}
+        q, msg = queue_add(st, rec, mode, opt or 'auto', task_name=task_name or None)
+        if q is None:
+            return None, msg or '加入追投队列失败'
+        rid = _find_record_id(st, p.get('name') or '', p.get('accountKey') or '', p.get('browserId') or '')
+        mate = (st['records'].get(rid) or {}).get('materialIds') if rid else []
+        if mate:
+            q['materialIds'] = list(mate)
+        q['source'] = 'rebuild'
+        q['planKey'] = str(key)
+        now = _now_ms()
+        p['rebuiltAt'] = now
+        if mode == 'volume':
+            kind_txt = '放量'
+        else:
+            kind_txt = '控成本·' + ('ROI' if opt == 'roi' else '出价')
+        _push_mark(p, {'t': now, 'auto': False, 'type': 'rebuild', 'label': '重建计划',
+                       'text': '重建计划（%s）→ 已按同名同值加入追投队列' % kind_txt})
+        return q, ''
+
+
+def delete_plans(m, keys):
+    """从计划监控列表移除所选计划（只删本机监控记录，不动千川页面、不删任务记录）。返回被移除计划名列表。"""
+    removed = []
+    with m.lock:
+        st = _st(m)
+        plans = st['monitor']['plans']
+        for k in list(keys or []):
+            p = plans.pop(k, None)
+            if p is not None:
+                removed.append(p.get('name') or p.get('id') or str(k))
+    if removed:
+        try:
+            m.save_snapshot()
+        except Exception:
+            pass
+    return removed
 
 
 # ─────────────────────────── 软件内界面：追投助手中心 ───────────────────────────
@@ -1654,8 +1997,76 @@ class MarkDialog(tk.Toplevel):
         self.destroy()
 
 
+HELP_TEXT = '''【追投助手 · 使用说明】
+
+一、目标账号（右上角）
+· 追投助手的「账号」就是主页监控卡片里的直播间（每张卡片 = 一个直播间 = 一个千川账号）。
+· 右上角「目标账号」下拉列出所有直播间，并显示它绑定的直播间网址（在主页卡片「设置 → 直播间设置」里绑定/修改）。
+· 切换目标账号后：计划监控只显示这个账号识别出的计划；「立即采样」「采集当前页」「素材ID」「追投队列执行」
+  都只在这个账号的浏览器里执行。
+· 计划监控 / 任务记录采集只在直播间设置里「勾选的监控网页」上执行（没勾选或全部勾选 = 这个账号的全部监控页；
+  全部取消勾选 = 不采样不改动）；未勾选的网页不会被刷新、采集或修改。
+· 账号识别：扩展读取当前页面的千川户ID（右上角 ID / 网址 aavid）并对应回主页直播间，同一浏览器里多个账号
+  （多个标签分组 / 多个千川户）会分别归到各自的直播间名下，不会串号；采样 / 采集到的账户列显示直播间名称（可改名）。
+
+二、计划监控
+· 每次采样在目标账号勾选的网页上后台只读「追投任务 / 追投计划」列表的消耗、预算、出价、ROI、追投方式、追投时长
+  （不切标签、不刷新网页、不点任何按钮、不发请求）；每 5 分钟（默认 300 秒）一轮：
+  先采样 → 采样完成后再按原逻辑刷新调控页并采集，采样期间不刷新网页。
+· 根据消耗变化算每条计划流速（元/时）、峰速，判定 停流 / 变慢 / 观察中 / 正常 / 预算跑完 / 已暂停 / 审核中 / 已结束。
+· 采样时列表里消失的计划自动记为「已暂停·消失」，不再监控 / 告警；重新出现自动恢复。
+· 采样时自动比对出价 / ROI / 预算变化并写入动作标注，也可双击或点「标注动作」手动标注，备注里显示动作后效果。
+
+三、勾选与右键（批量操作）
+· 计划表格第一列是勾选框「☐ / ☑」：点一下可单独勾选 / 取消；「全选当前」勾选当前列表全部计划，「取消勾选」清空。
+· 右键任意一行：弹出菜单「重建所选计划 / 删除所选计划」。
+  右键的那一行如果已勾选 → 对全部已勾选的计划批量执行；如果没勾选 → 只对右键这一行执行。
+· 重建所选计划：按每条计划原本的类型 —— 放量 / 控成本·ROI / 控成本·出价 —— 用原计划名称、原预算、
+  原 ROI 目标或原出价、原追投时长，生成一条同名同值的追投队列项（只加入「追投队列」，不自动执行、不自动提交；
+  执行时自动勾选素材 → 点「追投」→ 填数，最后提交仍由你自己点）。
+· 删除所选计划：只从本软件的「计划监控」列表移除这些计划（不动千川页面、不删任务记录）；
+  若要在千川里删除计划，请用「标记待删」后到千川页面手动处理。
+
+四、任务记录 / 素材搜索
+· 「采集当前页」：在目标账号勾选的网页上只读采集追投任务 / 计划列表；按账户分开记录，同名任务只记一次（不同账户同名各记一条）。
+· 采集后自动逐行悬停素材列读取素材ID；也可点「读取选中素材ID」；「按素材ID勾选素材（页面）」只勾选不提交。
+· 任务记录可按账户筛选 / 搜索；「素材搜索」输入多个素材ID可反查任务（任一命中 / 交集），也支持按账号筛选。
+
+五、追投队列
+· 可来自任务记录（控成本·ROI / 控成本·出价 / 放量）或计划监控的「重建所选计划」。
+· 「执行选中」会在该队列项所属账号的页面上：勾选素材（只勾目标素材并取消其它）→ 点「追投」→ 填写预算 / ROI / 出价 / 时长 / 任务名，
+  绝不点提交 / 下一步 / 发布；核对后请你自己提交。
+
+六、运行日志与设置
+· 运行日志只记录本机操作，不上传任何数据；数据保存在本软件 last_state.json。
+· 设置页可改流速监控规则（采样间隔、统计窗口、变慢阈值、停流判定、新计划宽限、保留时长、告警冷却、恢复比例、低量门槛）、
+  是否自动读素材ID、勾选素材时是否取消非目标已勾选、追投新任务名模板（{plan} {date} {time} {mode}）。
+· 主页的直播间卡片：点标题或「✎ 改名」可修改直播间名称（卡片与追投助手目标账号同步显示）；留空恢复默认名称。
+· 主页卡片「设置」：绑定直播间网址、查看同一直播间在同一个 / 不同浏览器打开的所有调控网页并逐个勾选、点击跳转。
+'''
+
+
+def _compact_remain(rm):
+    """计划监控「剩余」列用的紧凑文字（避免列宽不够被裁切）。"""
+    if rm is None:
+        return '-'
+    try:
+        rm = float(rm)
+    except Exception:
+        return '-'
+    if rm < 0:
+        rm = 0.0
+    if rm < 60:
+        return '约%d分' % max(1, _js_round(rm))
+    h = int(rm // 60)
+    m = _js_round(rm - h * 60)
+    if m >= 60:
+        h += 1; m = 0
+    return ('约%d时%d分' % (h, m)) if m else ('约%d时' % h)
+
+
 class AssistantCenterWindow(tk.Toplevel):
-    """追投助手中心（全部界面在软件内）：计划监控 / 任务记录 / 素材搜索 / 追投队列 / 运行日志 / 设置。"""
+    """追投助手中心（小清新界面）：计划监控 / 任务记录 / 素材搜索 / 追投队列 / 运行日志 / 设置与说明。"""
 
     def __init__(self, app, m):
         super().__init__(app)
@@ -1664,17 +2075,24 @@ class AssistantCenterWindow(tk.Toplevel):
         self._alive = True
         self.mon_filter = 'all'
         self._mon_map = {}
-        self.title('追投助手 · 计划监控（千川追投批量助手已集成到软件内）')
+        self._mon_checked = set()
+        self._mon_shown = []
+        self._acct_list = []
+        self._bids = []
+        self.mon_scope = 'target'
+        self.rec_acct = ''
+        self.search_acct = ''
+        self.title('追投助手')
         try:
             m.apply_icon(self)
         except Exception:
             pass
         self.configure(bg=m.BG)
         try:
-            m._center_popup(self, app, 1260, 860)
+            m._center_popup(self, app, 1280, 880)
         except Exception:
-            self.geometry('1260x860+70+40')
-        self.minsize(1040, 680)
+            self.geometry('1280x880+70+40')
+        self.minsize(1080, 700)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self._build()
         self.refresh_all()
@@ -1701,36 +2119,30 @@ class AssistantCenterWindow(tk.Toplevel):
     # ── 界面搭建 ──
     def _build(self):
         m = self.m
+        self._style_ttk()
         head = tk.Frame(self, bg=m.BG)
-        head.pack(fill='x', padx=18, pady=(12, 6))
+        head.pack(fill='x', padx=20, pady=(14, 8))
         left = tk.Frame(head, bg=m.BG)
-        left.pack(side='left', fill='x', expand=True)
-        tk.Label(left, text='追投助手 · 计划监控', font=(m.F_UI, 13, 'bold'), fg=m.TEXT, bg=m.BG).pack(anchor='w')
-        tk.Label(left, text='同事的「千川追投批量助手」已集成到软件内：扩展只负责读页面 / 按指令勾素材、点追投并填数（绝不点提交）；'
-                            '监控、记录、搜索、队列、日志、设置都在这里',
-                 font=(m.F_UI, 8), fg=m.MUTED, bg=m.BG, justify='left', wraplength=820).pack(anchor='w', pady=(2, 0))
+        left.pack(side='left')
+        tk.Label(left, text='追投助手', font=(m.F_UI, 16, 'bold'), fg=m.TEXT, bg=m.BG).pack(side='left')
         right = tk.Frame(head, bg=m.BG)
-        right.pack(side='right', anchor='n')
-        tk.Label(right, text='目标浏览器', font=(m.F_UI, 9), fg=m.MUTED, bg=m.BG).pack(side='left')
+        right.pack(side='right', anchor='n', pady=(4, 0))
+        tk.Label(right, text='目标账号', font=(m.F_UI, 9, 'bold'), fg=m.MUTED, bg=m.BG).pack(side='left')
         self.brow_var = tk.StringVar()
-        self.brow_cb = ttk.Combobox(right, textvariable=self.brow_var, state='readonly', width=42, font=(m.F_UI, 9))
+        self.brow_cb = ttk.Combobox(right, textvariable=self.brow_var, state='readonly', width=56,
+                                    font=(m.F_UI, 9), style='Asst.TCombobox')
         self.brow_cb.pack(side='left', padx=(6, 0))
         self.brow_cb.bind('<<ComboboxSelected>>', self._on_brow)
 
         # 底部状态栏（先占住，避免被内容挤出）
         bar = tk.Frame(self, bg=m.BG)
-        bar.pack(side='bottom', fill='x', padx=18, pady=(0, 10))
+        bar.pack(side='bottom', fill='x', padx=20, pady=(0, 10))
         self.status_l = tk.Label(bar, text='就绪', font=(m.F_UI, 9), fg=m.MUTED, bg=m.BG, anchor='w')
         self.status_l.pack(side='left', fill='x', expand=True)
         m._mini_btn(bar, '关闭', self.close).pack(side='right')
 
-        style = ttk.Style()
-        try:
-            style.configure('Asst.TNotebook.Tab', padding=[12, 6], font=(m.F_UI, 10))
-        except Exception:
-            pass
         self.nb = ttk.Notebook(self, style='Asst.TNotebook')
-        self.nb.pack(fill='both', expand=True, padx=14, pady=(4, 8))
+        self.nb.pack(fill='both', expand=True, padx=16, pady=(2, 8))
         self._build_monitor_tab()
         self._build_records_tab()
         self._build_search_tab()
@@ -1744,157 +2156,227 @@ class AssistantCenterWindow(tk.Toplevel):
         self._style_tree(self.tree_queue)
         self._style_tree(self.tree_logs)
 
+    def _style_ttk(self):
+        m = self.m
+        st = ttk.Style()
+        try:
+            st.theme_use('clam')
+        except Exception:
+            pass
+        try:
+            st.configure('Asst.TNotebook', background=m.BG, borderwidth=0, tabmargins=[0, 0, 0, 0])
+            st.configure('Asst.TNotebook.Tab', padding=[16, 8], font=(m.F_UI, 10), background=m.SURFACE2,
+                         foreground=m.MUTED, borderwidth=0, focuscolor=m.SURFACE2)
+            st.map('Asst.TNotebook.Tab',
+                   background=[('selected', m.SURFACE), ('active', m.BRAND_SOFT)],
+                   foreground=[('selected', m.BRAND_D), ('active', m.TEXT)],
+                   expand=[('selected', [1, 1, 1, 0])])
+        except Exception:
+            pass
+        try:
+            st.configure('Asst.Treeview', background=m.SURFACE, fieldbackground=m.SURFACE, foreground=m.TEXT,
+                         borderwidth=0, rowheight=34, font=(m.F_UI, 9))
+            st.configure('Asst.Treeview.Heading', background=m.BRAND_SOFT, foreground=m.BRAND_D,
+                         borderwidth=0, relief='flat', font=(m.F_UI, 9, 'bold'), padding=[4, 6])
+            st.map('Asst.Treeview', background=[('selected', m.SELECT_BG)], foreground=[('selected', m.TEXT)])
+            st.layout('Asst.Treeview', [('Asst.Treeview.treearea', {'sticky': 'nswe'})])
+        except Exception:
+            pass
+        try:
+            st.configure('Asst.Vertical.TScrollbar', background=m.SURFACE2, troughcolor=m.SURFACE,
+                         bordercolor=m.SURFACE, arrowcolor=m.MUTED, gripcount=0,
+                         lightcolor=m.SURFACE, darkcolor=m.SURFACE)
+            st.map('Asst.Vertical.TScrollbar', background=[('active', m.BRAND_SOFT)])
+        except Exception:
+            pass
+        try:
+            st.configure('Asst.TCombobox', fieldbackground='#F7FCFA', background=m.BRAND_SOFT,
+                         foreground=m.TEXT, arrowcolor=m.BRAND_D, bordercolor=m.LINE,
+                         lightcolor=m.LINE, darkcolor=m.LINE, padding=4)
+            st.map('Asst.TCombobox', fieldbackground=[('readonly', '#F7FCFA')],
+                   foreground=[('readonly', m.TEXT)], selectbackground=[('readonly', '#F7FCFA')],
+                   selectforeground=[('readonly', m.TEXT)])
+        except Exception:
+            pass
+
     def _style_tree(self, tree):
         m = self.m
         try:
-            tree.tag_configure('dead', background='#FDECEC', foreground='#C62B31')
-            tree.tag_configure('slow', background='#FFF4E0', foreground='#B45309')
-            tree.tag_configure('normal', background='#E8F7EF', foreground='#1F7A4D')
-            tree.tag_configure('pending', background='#EDF4FF', foreground='#2B4C7E')
-            tree.tag_configure('gray', background='#F4F6F9', foreground='#6B7787')
-            tree.tag_configure('prot', background='#FFF7E0', foreground='#7A4B00')
-            tree.tag_configure('fail', background='#FDECEC', foreground='#C62B31')
-            tree.tag_configure('ok', background='#E8F7EF', foreground='#1F7A4D')
+            tree.tag_configure('dead', background='#FFECEC', foreground='#B8434B')
+            tree.tag_configure('slow', background='#FFF5E3', foreground='#A8661B')
+            tree.tag_configure('normal', background='#E4F6EE', foreground='#1F7A5A')
+            tree.tag_configure('pending', background='#E9F2FF', foreground='#3B6FA8')
+            tree.tag_configure('gray', background='#F4F8F6', foreground='#6B857D')
+            tree.tag_configure('prot', background='#FFF8E1', foreground='#7A5B00')
+            tree.tag_configure('fail', background='#FFECEC', foreground='#B8434B')
+            tree.tag_configure('ok', background='#E4F6EE', foreground='#1F7A5A')
+            tree.tag_configure('even', background='#FBFEFC')
         except Exception:
             pass
 
     @staticmethod
     def _tree(parent, cols, heads, widths, stretch_col=None, height=14):
-        tf = tk.Frame(parent, bg='#FFFFFF')
-        tf.pack(fill='both', expand=True, padx=10, pady=(0, 8))
-        tree = ttk.Treeview(tf, columns=cols, show='headings', selectmode='browse', height=height)
+        tf = tk.Frame(parent, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        tf.pack(fill='both', expand=True, padx=12, pady=(0, 8))
+        tree = ttk.Treeview(tf, columns=cols, show='headings', selectmode='browse', height=height,
+                            style='Asst.Treeview')
         for c, h, w in zip(cols, heads, widths):
             tree.heading(c, text=h)
-            tree.column(c, width=w, minwidth=40, anchor=('w' if c in ('name', 'acct', 'note', 'detail', 'task', 'mids') else 'center'),
+            tree.column(c, width=w, minwidth=(28 if c == 'sel' else 40),
+                        anchor=('w' if c in ('name', 'acct', 'note', 'detail', 'task', 'mids', 'mats') else 'center'),
                         stretch=(c == stretch_col))
-        sb = ttk.Scrollbar(tf, orient='vertical', command=tree.yview)
+        sb = ttk.Scrollbar(tf, orient='vertical', command=tree.yview, style='Asst.Vertical.TScrollbar')
         tree.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y')
         tree.pack(side='left', fill='both', expand=True)
         return tree
 
+    def _tab(self, title):
+        f = tk.Frame(self.nb, bg=SURFACE)
+        self.nb.add(f, text=title)
+        return f
+
     def _build_monitor_tab(self):
         m = self.m
-        f = tk.Frame(self.nb, bg=m.SURFACE)
-        self.nb.add(f, text=' 计划监控 ')
-        top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=10, pady=(10, 4))
+        f = self._tab(' 计划监控 ')
+        top = tk.Frame(f, bg=SURFACE)
+        top.pack(fill='x', padx=12, pady=(12, 6))
         self.mon_cards = {}
         for key, label in (('all', '全部'), ('dead', '停流'), ('slow', '变慢'), ('pending', '观察中'),
-                           ('normal', '正常'), ('budget', '预算跑完/暂停/结束'), ('gone', '已暂停·消失'), ('other', '已忽略/已重建')):
-            lb = tk.Label(top, text=label, font=(m.F_UI, 9, 'bold'), fg=m.TEXT, bg=m.SURFACE2, padx=10, pady=4, cursor='hand2')
+                           ('normal', '正常'), ('budget', '预算跑完/暂停'), ('gone', '已暂停·消失'), ('other', '已忽略/已重建')):
+            lb = tk.Label(top, text=label, font=(m.F_UI, 9, 'bold'), fg=m.MUTED, bg=m.SURFACE2, padx=11, pady=5, cursor='hand2')
             lb.pack(side='left', padx=(0, 6))
             lb.bind('<Button-1>', lambda e, k=key: self.set_mon_filter(k))
             self.mon_cards[key] = lb
-        tk.Label(top, text='点状态卡筛选；双击行可标注动作', font=(m.F_UI, 8), fg=m.DIM, bg=m.SURFACE).pack(side='left', padx=(6, 0))
-        btns = tk.Frame(f, bg=m.SURFACE)
-        btns.pack(fill='x', padx=10, pady=(2, 6))
-        m._mini_btn(btns, '立即采样', self.act_sample, primary=True).pack(side='left', padx=(0, 6))
-        m._mini_btn(btns, '重建并加入追投队列', self.act_rebuild).pack(side='left', padx=(0, 6))
-        m._mini_btn(btns, '标注动作', self.act_mark).pack(side='left', padx=(0, 6))
-        m._mini_btn(btns, '忽略 / 恢复', self.act_mute).pack(side='left', padx=(0, 6))
-        m._mini_btn(btns, '标记待删 / 取消', self.act_delplan).pack(side='left', padx=(0, 6))
-        m._mini_btn(btns, '导出 CSV', self.act_export_csv).pack(side='left', padx=(0, 6))
-        m._mini_btn(btns, '清空监控', self.act_clear_mon, danger=True).pack(side='left')
-        cols = ('st', 'name', 'acct', 'speed', 'peak', 'delta', 'budget', 'bid', 'roi', 'remain', 'note')
-        heads = ('状态', '计划名称', '账户', '流速 元/时', '峰速 元/时', '近N分涨', '预算', '出价', 'ROI', '剩余', '备注 / 动作后效果')
-        widths = (58, 154, 72, 98, 98, 78, 52, 50, 50, 100, 324)
+        tk.Label(top, text='显示', font=(m.F_UI, 8), fg=m.DIM, bg=m.SURFACE).pack(side='right', padx=(0, 4))
+        self.mon_scope_var = tk.StringVar(value='目标账号')
+        self.mon_scope_cb = ttk.Combobox(top, textvariable=self.mon_scope_var, state='readonly', width=9,
+                                         values=['目标账号', '全部账号'], font=(m.F_UI, 9), style='Asst.TCombobox')
+        self.mon_scope_cb.pack(side='right')
+        self.mon_scope_cb.bind('<<ComboboxSelected>>', self._on_mon_scope)
+
+        btns = tk.Frame(f, bg=SURFACE)
+        btns.pack(fill='x', padx=12, pady=(0, 6))
+        for text, cmd, kw in (
+                ('立即采样', self.act_sample, {'primary': True}),
+                ('全选当前', self.act_check_all, {}),
+                ('取消勾选', self.act_uncheck_all, {}),
+                ('重建所选', self.act_rebuild, {}),
+                ('删除所选', self.act_delete_plans, {'danger': True}),
+                ('标注动作', self.act_mark, {}),
+                ('忽略 / 恢复', self.act_mute, {}),
+                ('标记待删 / 取消', self.act_delplan, {}),
+                ('导出 CSV', self.act_export_csv, {}),
+                ('清空监控', self.act_clear_mon, {'danger': True})):
+            b = m._mini_btn(btns, text, cmd, **kw)
+            b.pack(side='left', padx=(0, 5))
+        cols = ('sel', 'st', 'name', 'acct', 'mode', 'speed', 'peak', 'delta', 'budget', 'bid', 'roi', 'remain', 'note')
+        heads = ('选', '状态', '计划名称', '账户/直播间', '投放类型', '流速 元/时', '峰速 元/时', '近N分涨', '预算', '出价', 'ROI', '剩余', '备注 / 动作后效果')
+        widths = (36, 62, 136, 108, 94, 96, 96, 74, 48, 42, 44, 92, 218)
         self.tree_mon = self._tree(f, cols, heads, widths, stretch_col='note', height=15)
-        self.tree_mon.bind('<Double-1>', lambda e: self.act_mark())
+        self.tree_mon.bind('<Button-1>', self._on_mon_click)
+        self.tree_mon.bind('<Button-3>', self._on_mon_menu)
+        self.tree_mon.bind('<Double-1>', self._on_mon_dbl)
         self.mon_tip = tk.Label(f, text='', font=(m.F_UI, 8), fg=m.DIM, bg=m.SURFACE, anchor='w')
-        self.mon_tip.pack(fill='x', padx=10, pady=(0, 4))
+        self.mon_tip.pack(fill='x', padx=12, pady=(0, 4))
 
     def _build_records_tab(self):
         m = self.m
-        f = tk.Frame(self.nb, bg=m.SURFACE)
-        self.nb.add(f, text=' 任务记录 ')
+        f = self._tab(' 任务记录 ')
         top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=10, pady=(10, 4))
+        top.pack(fill='x', padx=12, pady=(12, 5))
         tk.Label(top, text='搜索', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left')
         self.rec_kw = tk.StringVar()
-        ent = tk.Entry(top, textvariable=self.rec_kw, font=(m.F_UI, 9), width=22, bg='#FFFFFF', fg=m.TEXT, relief='flat', highlightthickness=1, highlightbackground=m.LINE, highlightcolor=m.ACCENT)
-        ent.pack(side='left', padx=(6, 10), ipady=3)
+        ent = tk.Entry(top, textvariable=self.rec_kw, font=(m.F_UI, 9), width=18, bg='#F7FCFA', fg=m.TEXT, relief='flat',
+                       highlightthickness=1, highlightbackground=m.LINE, highlightcolor=m.BRAND)
+        ent.pack(side='left', padx=(6, 8), ipady=4)
         self.rec_kw.trace_add('write', lambda *a: self.refresh_records())
-        m._mini_btn(top, '采集当前页', self.act_scan, primary=True).pack(side='left', padx=(0, 6))
-        m._mini_btn(top, '读取缺失素材ID', lambda: request_materials(self.app, self.m)).pack(side='left', padx=(0, 6))
-        m._mini_btn(top, '读取选中素材ID', self.act_read_sel).pack(side='left', padx=(0, 6))
-        m._mini_btn(top, '按素材ID勾选素材（页面）', self.act_check_mats).pack(side='left', padx=(0, 6))
+        tk.Label(top, text='账号', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left')
+        self.rec_acct_var = tk.StringVar(value='全部账号')
+        self.rec_acct_cb = ttk.Combobox(top, textvariable=self.rec_acct_var, state='readonly', width=14,
+                                        font=(m.F_UI, 9), style='Asst.TCombobox')
+        self.rec_acct_cb.pack(side='left', padx=(6, 10))
+        self.rec_acct_cb.bind('<<ComboboxSelected>>', self._on_rec_acct)
+        m._mini_btn(top, '采集当前页', self.act_scan, primary=True).pack(side='left', padx=(0, 5))
+        m._mini_btn(top, '读取缺失素材ID', lambda: request_materials(self.app, self.m)).pack(side='left', padx=(0, 5))
+        m._mini_btn(top, '读取选中素材ID', self.act_read_sel).pack(side='left', padx=(0, 5))
+        m._mini_btn(top, '按素材ID勾选素材（页面）', self.act_check_mats).pack(side='left')
         btns = tk.Frame(f, bg=m.SURFACE)
-        btns.pack(fill='x', padx=10, pady=(0, 6))
+        btns.pack(fill='x', padx=12, pady=(0, 6))
         tk.Label(btns, text='选中记录 → 加入追投队列：', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left', padx=(0, 4))
-        m._mini_btn(btns, '控成本·ROI', lambda: self.act_add_queue('cost', 'roi')).pack(side='left', padx=(0, 6))
-        m._mini_btn(btns, '控成本·出价', lambda: self.act_add_queue('cost', 'bid')).pack(side='left', padx=(0, 6))
+        m._mini_btn(btns, '控成本·ROI', lambda: self.act_add_queue('cost', 'roi')).pack(side='left', padx=(0, 5))
+        m._mini_btn(btns, '控成本·出价', lambda: self.act_add_queue('cost', 'bid')).pack(side='left', padx=(0, 5))
         m._mini_btn(btns, '放量追投', lambda: self.act_add_queue('volume', '')).pack(side='left', padx=(0, 10))
-        m._mini_btn(btns, '保护 / 解除', self.act_protect).pack(side='left', padx=(0, 6))
+        m._mini_btn(btns, '保护 / 解除', self.act_protect).pack(side='left', padx=(0, 5))
         m._mini_btn(btns, '删除记录', self.act_del_record, danger=True).pack(side='left')
         cols = ('acct', 'name', 'pid', 'mats', 'budget', 'bid', 'roi', 'roi1h', 'status', 'prot')
-        heads = ('账户', '任务名称', '计划ID', '素材数/素材ID', '预算', '出价', 'ROI', '1hROI', '状态', '保护')
-        widths = (92, 186, 116, 224, 58, 52, 52, 62, 78, 62)
+        heads = ('账户/直播间', '任务名称', '计划ID', '素材数/素材ID', '预算', '出价', 'ROI', '1hROI', '状态', '保护')
+        widths = (108, 194, 112, 214, 54, 48, 48, 56, 74, 58)
         self.tree_rec = self._tree(f, cols, heads, widths, stretch_col='mats', height=15)
 
     def _build_search_tab(self):
         m = self.m
-        f = tk.Frame(self.nb, bg=m.SURFACE)
-        self.nb.add(f, text=' 素材搜索 ')
+        f = self._tab(' 素材搜索 ')
         top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=10, pady=(10, 4))
-        tk.Label(top, text='素材ID（多个可用空格 / 逗号 / 换行分隔）', font=(m.F_UI, 9, 'bold'), fg=m.TEXT, bg=m.SURFACE).pack(anchor='w')
-        self.search_txt = tk.Text(f, height=4, font=(m.F_UI, 9), bg=m.SURFACE2, fg=m.TEXT, relief='flat', wrap='word')
-        self.search_txt.pack(fill='x', padx=10, pady=(4, 6))
-        row = tk.Frame(f, bg=m.SURFACE)
-        row.pack(fill='x', padx=10, pady=(0, 6))
+        top.pack(fill='x', padx=12, pady=(12, 4))
+        tk.Label(top, text='素材ID', font=(m.F_UI, 10, 'bold'), fg=m.TEXT, bg=m.SURFACE).pack(side='left')
+        tk.Label(top, text='（多个可用空格 / 逗号 / 换行分隔）', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left', padx=(6, 0))
         self.search_all = tk.BooleanVar(value=False)
-        tk.Checkbutton(row, text='交集（任务必须同时包含全部素材ID）', variable=self.search_all, font=(m.F_UI, 9),
+        tk.Checkbutton(top, text='交集（任务必须同时包含全部素材ID）', variable=self.search_all, font=(m.F_UI, 9),
                        fg=m.MUTED, bg=m.SURFACE, activebackground=m.SURFACE, selectcolor=m.SURFACE,
-                       highlightthickness=0, bd=0).pack(side='left')
-        m._mini_btn(row, '搜索', self.act_search, primary=True).pack(side='left', padx=(10, 6))
+                       highlightthickness=0, bd=0).pack(side='left', padx=(12, 0))
+        tk.Label(top, text='账号', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left', padx=(10, 0))
+        self.search_acct_var = tk.StringVar(value='全部账号')
+        self.search_acct_cb = ttk.Combobox(top, textvariable=self.search_acct_var, state='readonly', width=14,
+                                           font=(m.F_UI, 9), style='Asst.TCombobox')
+        self.search_acct_cb.pack(side='left', padx=(6, 0))
+        self.search_acct_cb.bind('<<ComboboxSelected>>', self._on_search_acct)
+        self.search_txt = tk.Text(f, height=4, font=(m.F_UI, 9), bg='#F7FCFA', fg=m.TEXT, relief='flat',
+                                  highlightbackground=m.LINE, highlightcolor=m.BRAND, highlightthickness=1, wrap='word')
+        self.search_txt.pack(fill='x', padx=12, pady=(6, 6))
+        row = tk.Frame(f, bg=m.SURFACE)
+        row.pack(fill='x', padx=12, pady=(0, 6))
+        m._mini_btn(row, '搜索', self.act_search, primary=True).pack(side='left', padx=(0, 5))
         m._mini_btn(row, '清空', lambda: (self.search_txt.delete('1.0', 'end'), self.refresh_search())).pack(side='left')
         self.search_info = tk.Label(row, text='', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE)
         self.search_info.pack(side='left', padx=(10, 0))
         cols = ('mids', 'name', 'acct', 'budget', 'roi', 'bid', 'pid')
-        heads = ('命中素材ID', '任务名称', '账户', '预算', 'ROI目标', '出价', '计划ID')
-        widths = (230, 250, 130, 66, 64, 60, 140)
+        heads = ('命中素材ID', '任务名称', '账户/直播间', '预算', 'ROI目标', '出价', '计划ID')
+        widths = (224, 244, 130, 62, 62, 56, 134)
         self.tree_search = self._tree(f, cols, heads, widths, stretch_col='name', height=14)
 
     def _build_queue_tab(self):
         m = self.m
-        f = tk.Frame(self.nb, bg=m.SURFACE)
-        self.nb.add(f, text=' 追投队列 ')
+        f = self._tab(' 追投队列 ')
         top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=10, pady=(10, 6))
-        m._mini_btn(top, '执行选中（页面勾素材 → 点追投 → 填数）', self.act_queue_run, primary=True).pack(side='left', padx=(0, 6))
-        m._mini_btn(top, '删除选中', self.act_queue_del).pack(side='left', padx=(0, 6))
-        m._mini_btn(top, '清空已完成/失败', self.act_queue_clear).pack(side='left', padx=(0, 10))
-        tk.Label(f, text='执行前请确认目标浏览器停在要追投的「素材列表页」（页面上有可勾选的素材行和“追投”按钮）；执行时自动勾素材 → 点追投 → 填数，绝不点提交。',
-                 font=(m.F_UI, 8), fg=m.DIM, bg=m.SURFACE, anchor='w').pack(fill='x', padx=10, pady=(0, 4))
+        top.pack(fill='x', padx=12, pady=(12, 6))
+        m._mini_btn(top, '执行选中（勾素材 → 点追投 → 填数）', self.act_queue_run, primary=True).pack(side='left', padx=(0, 5))
+        m._mini_btn(top, '删除选中', self.act_queue_del).pack(side='left', padx=(0, 5))
+        m._mini_btn(top, '清空已完成/失败', self.act_queue_clear).pack(side='left')
         cols = ('st', 'acct', 'name', 'mode', 'vals', 'task', 'time', 'note')
-        heads = ('状态', '账户', '来源任务', '方式', '填写数值', '新任务名', '时间', '结果说明')
-        widths = (82, 64, 138, 102, 166, 118, 118, 328)
+        heads = ('状态', '账户/直播间', '来源任务', '方式', '填写数值', '新任务名', '时间', '结果说明')
+        widths = (82, 106, 140, 92, 166, 118, 108, 304)
         self.tree_queue = self._tree(f, cols, heads, widths, stretch_col='note', height=15)
 
     def _build_logs_tab(self):
         m = self.m
-        f = tk.Frame(self.nb, bg=m.SURFACE)
-        self.nb.add(f, text=' 运行日志 ')
+        f = self._tab(' 运行日志 ')
         top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=10, pady=(10, 6))
+        top.pack(fill='x', padx=12, pady=(12, 6))
         m._mini_btn(top, '清空日志', self.act_clear_logs).pack(side='left')
-        tk.Label(top, text='只记录本机操作，不上传任何数据', font=(m.F_UI, 8), fg=m.DIM, bg=m.SURFACE).pack(side='left', padx=(10, 0))
         cols = ('t', 'lv', 'title', 'detail')
         heads = ('时间', '级别', '操作', '说明')
-        widths = (110, 52, 200, 560)
+        widths = (102, 50, 196, 560)
         self.tree_logs = self._tree(f, cols, heads, widths, stretch_col='detail', height=16)
 
     def _build_settings_tab(self):
         m = self.m
-        f = tk.Frame(self.nb, bg=m.SURFACE)
-        self.nb.add(f, text=' 设置 ')
-        tk.Label(f, text='计划监控（流速监控）规则', font=(m.F_UI, 11, 'bold'), fg=m.TEXT, bg=m.SURFACE).pack(anchor='w', padx=10, pady=(10, 2))
-        tk.Label(f, text='只读当前「追投任务列表 / 追投计划列表」页已显示的消耗列（后台读取，不切标签、不刷新网页、不点按钮、不发请求）；'
-                         '每 5 分钟（默认 300 秒）先采样 → 采样完成后再刷新调控页；列表里消失的计划自动记为「已暂停·消失」不再监控。改完点「保存设置」立即生效。',
-                 font=(m.F_UI, 8), fg=m.MUTED, bg=m.SURFACE, justify='left', wraplength=1150).pack(anchor='w', padx=10)
+        f = self._tab(' 设置 ')
+        top = tk.Frame(f, bg=m.SURFACE)
+        top.pack(fill='x', padx=12, pady=(12, 2))
+        tk.Label(top, text='计划监控（流速监控）规则', font=(m.F_UI, 11, 'bold'), fg=m.TEXT, bg=m.SURFACE).pack(side='left')
         grid = tk.Frame(f, bg=m.SURFACE)
-        grid.pack(anchor='w', padx=10, pady=(8, 4))
+        grid.pack(anchor='w', padx=12, pady=(8, 2))
         self.set_vars = {}
         fields = [
             ('intervalSec', '采样/刷新联动间隔（秒，默认300=5分钟）'), ('windowMin', '统计窗口（分钟，2~30）'),
@@ -1907,40 +2389,50 @@ class AssistantCenterWindow(tk.Toplevel):
             half = 5
             r = idx if idx < half else idx - half
             cb = 0 if idx < half else 2
-            tk.Label(grid, text=label, font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE).grid(row=r, column=cb, sticky='w', pady=2, padx=(0 if cb == 0 else 18, 0))
+            tk.Label(grid, text=label, font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE).grid(row=r, column=cb, sticky='w', pady=2, padx=(0 if cb == 0 else 16, 0))
             var = tk.StringVar()
-            tk.Entry(grid, textvariable=var, font=(m.F_UI, 9), width=10, bg=m.SURFACE2, fg=m.TEXT, relief='flat').grid(row=r, column=cb + 1, sticky='w', padx=(8, 0), ipady=2)
+            tk.Entry(grid, textvariable=var, font=(m.F_UI, 9), width=10, bg='#F7FCFA', fg=m.TEXT, relief='flat',
+                     highlightthickness=1, highlightbackground=m.LINE, highlightcolor=m.BRAND).grid(row=r, column=cb + 1, sticky='w', padx=(8, 0), ipady=2)
             self.set_vars[key] = var
         chk = tk.Frame(f, bg=m.SURFACE)
-        chk.pack(anchor='w', padx=10, pady=(4, 4))
+        chk.pack(anchor='w', padx=12, pady=(4, 2))
         self.sv_enabled = tk.BooleanVar(value=True)
         self.sv_autoread = tk.BooleanVar(value=True)
         self.sv_uncheck = tk.BooleanVar(value=True)
-        for var, text in ((self.sv_enabled, '启用计划监控（按采样间隔自动采样目标浏览器当前千川列表页）'),
+        for var, text in ((self.sv_enabled, '启用计划监控（按采样间隔在目标账号勾选的监控网页后台只读采样）'),
                           (self.sv_autoread, '采集当前页后自动逐行悬停素材列读取素材ID'),
                           (self.sv_uncheck, '按素材ID勾选素材时取消非目标已勾选素材')):
             tk.Checkbutton(chk, text=text, variable=var, font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE,
                            activebackground=m.SURFACE, selectcolor=m.SURFACE, highlightthickness=0, bd=0).pack(anchor='w', pady=1)
         row = tk.Frame(f, bg=m.SURFACE)
-        row.pack(anchor='w', padx=10, pady=(4, 4))
+        row.pack(anchor='w', padx=12, pady=(2, 2))
         tk.Label(row, text='追投新任务名模板（可用 {plan} {date} {time} {mode}；默认 {plan} = 与来源任务同名）',
                  font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE).pack(side='left')
         self.sv_tpl = tk.StringVar(value='{plan}')
-        tk.Entry(row, textvariable=self.sv_tpl, font=(m.F_UI, 9), width=26, bg=m.SURFACE2, fg=m.TEXT, relief='flat').pack(side='left', padx=(8, 0), ipady=2)
+        tk.Entry(row, textvariable=self.sv_tpl, font=(m.F_UI, 9), width=24, bg='#F7FCFA', fg=m.TEXT, relief='flat',
+                 highlightthickness=1, highlightbackground=m.LINE, highlightcolor=m.BRAND).pack(side='left', padx=(8, 0), ipady=2)
         brow = tk.Frame(f, bg=m.SURFACE)
-        brow.pack(anchor='w', padx=10, pady=(8, 4))
+        brow.pack(anchor='w', padx=12, pady=(2, 6))
         m._mini_btn(brow, '保存设置', self.act_save_settings, primary=True).pack(side='left')
-        tk.Label(f, text='说明：① 监控状态 停流 / 变慢 / 观察中 / 正常 / 预算跑完 / 已暂停 / 审核中 / 已结束 全部显示在「计划监控」页；\n'
-                         '② 采样时自动比对上一轮的出价 / ROI / 预算，变了就记一条动作标注并显示在备注里，之后看消耗有没有重新起来；\n'
-                         '③ 「重建并加入追投队列」只入队，执行追投时也绝不点提交；④ 数据保存在本软件 last_state.json，不再存在浏览器扩展里。',
-                 font=(m.F_UI, 8), fg=m.MUTED, bg=m.SURFACE, justify='left', wraplength=1150).pack(anchor='w', padx=10, pady=(6, 0))
-
-
+        # 说明 / 关于：统一放在设置页底部（其他页只保留操作与状态）
+        hh = tk.Frame(f, bg=m.SURFACE)
+        hh.pack(fill='x', padx=12, pady=(2, 2))
+        tk.Label(hh, text='使用说明（关于 / 操作步骤 / 常见问题）', font=(m.F_UI, 10, 'bold'), fg=m.BRAND_D, bg=m.SURFACE).pack(side='left')
+        hwrap = tk.Frame(f, bg=m.SURFACE, highlightbackground=m.LINE, highlightthickness=1)
+        hwrap.pack(fill='both', expand=True, padx=12, pady=(2, 8))
+        self.help_txt = tk.Text(hwrap, height=9, font=(m.F_UI, 9), bg='#FBFEFC', fg=m.TEXT, relief='flat', bd=0,
+                                highlightthickness=0, wrap='word', padx=10, pady=8, spacing1=1, spacing3=1, cursor='arrow')
+        hsb = ttk.Scrollbar(hwrap, orient='vertical', command=self.help_txt.yview, style='Asst.Vertical.TScrollbar')
+        self.help_txt.configure(yscrollcommand=hsb.set)
+        hsb.pack(side='right', fill='y')
+        self.help_txt.pack(side='left', fill='both', expand=True)
+        self.help_txt.insert('1.0', HELP_TEXT)
+        self.help_txt.configure(state='disabled')
 
     # ── 刷新界面 ──
     def set_status(self, text, warn=False):
         try:
-            self.status_l.configure(text=str(text or '')[:220], fg=(self.m.ACCENT_D if warn else '#2F6F4F'))
+            self.status_l.configure(text=str(text or '')[:220], fg=(self.m.ACCENT_D if warn else self.m.BRAND_D))
         except Exception:
             pass
 
@@ -1956,36 +2448,118 @@ class AssistantCenterWindow(tk.Toplevel):
     def refresh_browsers(self):
         m = self.m
         try:
-            bs = browsers(m)
-            self._bids = [b['bid'] for b in bs]
-            vals = ['%s · %s · %s%s' % (b['label'], b['profile'], '在线' if b['online'] else '离线',
-                                         (' · 扩展 ' + b['ext']) if b['ext'] else '') for b in bs]
+            accs = accounts(m)
+            self._acct_list = accs
+            self._bids = [a['key'] for a in accs]
+            vals = []
+            for a in accs:
+                u = a.get('bound_url') or a.get('monitor_url') or ''
+                us = re.sub(r'^https?://', '', u)[:70] if u else '未绑定网址'
+                tail = (' · 绑定 ' + us) if a.get('has_bind') else (' · ' + us)
+                vals.append('%s · %s%s' % (a['label'], '在线' if a['online'] else '离线', tail))
             self.brow_cb['values'] = vals
-            cur = pick_browser(m)
-            if cur in self._bids:
-                self.brow_cb.current(self._bids.index(cur))
+            keys = [a['key'] for a in accs]
+            tgt = target_account(m)
+            if tgt and tgt['key'] in keys:
+                self.brow_cb.current(keys.index(tgt['key']))
             elif vals:
                 self.brow_cb.current(0)
             else:
-                self.brow_var.set('（没有已保存的直播间浏览器）')
+                self.brow_var.set('（没有已保存的直播间）')
+            self._fill_acct_combos()
         except Exception:
             pass
 
+    def _acct_options(self):
+        opts = [('', '全部账号')]
+        seen = {}
+        for a in self._acct_list:
+            lb = a['label']
+            if lb in seen:
+                lb = '%s·%s' % (lb, a['profile'][-6:])
+            seen[a['label']] = 1
+            opts.append((a['acct'], lb))
+        return opts
+
+    def _fill_acct_combos(self):
+        opts = self._acct_options()
+        keys = [k for k, _ in opts]
+        labels = [lb for _, lb in opts]
+        for attr, cur_attr, var in (('rec_acct_cb', 'rec_acct', self.rec_acct_var),
+                                    ('search_acct_cb', 'search_acct', self.search_acct_var)):
+            cb = getattr(self, attr, None)
+            if cb is None:
+                continue
+            cur = getattr(self, cur_attr, '')
+            if cur not in keys:
+                cur = ''
+                setattr(self, cur_attr, '')
+            try:
+                cb['values'] = labels
+                cb.current(keys.index(cur))
+                var.set(labels[keys.index(cur)])
+            except Exception:
+                pass
+
     def _on_brow(self, _e=None):
         idx = self.brow_cb.current()
-        bids = getattr(self, '_bids', [])
-        if not (0 <= idx < len(bids)):
+        accs = self._acct_list or []
+        if not (0 <= idx < len(accs)):
             return
-        bid = bids[idx]
+        acc = accs[idx]
         with self.m.lock:
             st = _st(self.m)
-            st['settings']['target_browser_id'] = bid
+            st['settings']['target_monitor_key'] = acc['key']
+            st['settings']['target_acct'] = acc['acct']
+            st['settings']['target_browser_id'] = acc['bid']
         try:
             self.m.save_snapshot()
         except Exception:
             pass
-        self.set_status('目标浏览器已切换（计划监控自动采样 / 采集 / 执行都用这个浏览器）')
+        self.set_status('目标账号已切换：%s（计划采样 / 采集 / 执行都使用该账号在直播间设置里勾选的网页）' % acc['label'])
         self.refresh_monitor()
+        self.refresh_records()
+        self.refresh_search()
+        self.refresh_queue()
+
+    def _on_mon_scope(self, _e=None):
+        self.mon_scope = 'all' if self.mon_scope_var.get() == '全部账号' else 'target'
+        self.refresh_monitor()
+
+    def _on_rec_acct(self, _e=None):
+        opts = self._acct_options()
+        idx = self.rec_acct_cb.current()
+        self.rec_acct = opts[idx][0] if 0 <= idx < len(opts) else ''
+        self.refresh_records()
+
+    def _on_search_acct(self, _e=None):
+        opts = self._acct_options()
+        idx = self.search_acct_cb.current()
+        self.search_acct = opts[idx][0] if 0 <= idx < len(opts) else ''
+        self.refresh_search()
+
+    @staticmethod
+    def _mode_text(p):
+        try:
+            mode, opt = plan_rebuild_kind(p)
+        except Exception:
+            mode, opt = 'cost', 'roi'
+        if mode == 'volume':
+            return '放量'
+        return '控成本ROI' if opt == 'roi' else '控成本出价'
+
+    def _plan_in_target(self, p, tgt):
+        if not tgt:
+            return False
+        if str(p.get('browserId') or '') != str(tgt.get('bid') or ''):
+            return False
+        if p.get('monitorKey') and p.get('monitorKey') == tgt.get('key'):
+            return True
+        ak = str(p.get('accountKey') or '')
+        if ak == str(tgt.get('acct') or ''):
+            return True
+        aa = str(tgt.get('aavid') or '')
+        return bool(aa and ak in ('id:' + aa, 'a:' + aa))
 
     def refresh_monitor(self):
         m = self.m
@@ -1994,10 +2568,15 @@ class AssistantCenterWindow(tk.Toplevel):
             with m.lock:
                 st = _st(m)
                 cfg = mon_config(st['settings']['monitor'])
-                plans = list(st['monitor']['plans'].values())
+                plans_all = [dict(p) for p in st['monitor']['plans'].values()]
                 last_sample = int(st.get('lastSampleAt') or 0)
                 last_err = st.get('lastSampleErr') or ''
                 enabled = bool(cfg.get('enabled', True))
+            tgt = target_account(m)
+            self._mon_checked &= set(p.get('k') for p in plans_all)
+            plans = plans_all
+            if self.mon_scope == 'target':
+                plans = [p for p in plans_all if self._plan_in_target(p, tgt)]
             groups = {}
             counts = {'all': len(plans), 'dead': 0, 'slow': 0, 'pending': 0, 'normal': 0, 'budget': 0, 'gone': 0, 'other': 0}
             for p in plans:
@@ -2011,11 +2590,11 @@ class AssistantCenterWindow(tk.Toplevel):
                 groups[p.get('k')] = g
                 counts[g] = counts.get(g, 0) + 1
             labels = {'all': '全部', 'dead': '停流', 'slow': '变慢', 'pending': '观察中', 'normal': '正常',
-                      'budget': '预算跑完/暂停/结束', 'gone': '已暂停·消失', 'other': '已忽略/已重建'}
+                      'budget': '预算跑完/暂停', 'gone': '已暂停·消失', 'other': '已忽略/已重建'}
             for k, lb in self.mon_cards.items():
                 cur = (self.mon_filter == k)
                 lb.configure(text='%s %d' % (labels.get(k, k), counts.get(k, 0)),
-                             bg=(m.ACCENT if cur else m.SURFACE2), fg=('#FFFFFF' if cur else m.TEXT))
+                             bg=(m.BRAND if cur else m.SURFACE2), fg=('#FFFFFF' if cur else m.MUTED))
             flt = self.mon_filter or 'all'
             rows = []
             for p in plans:
@@ -2027,6 +2606,7 @@ class AssistantCenterWindow(tk.Toplevel):
                 elif groups.get(p.get('k')) != flt:
                     continue
                 rows.append(p)
+
             def _rk(p):
                 if p.get('muted') or p.get('replacedBy'):
                     return 9
@@ -2039,9 +2619,12 @@ class AssistantCenterWindow(tk.Toplevel):
             keep = sel[0] if sel else None
             tree.delete(*tree.get_children())
             self._mon_map = {}
+            self._mon_shown = []
             for i, p in enumerate(rows):
                 iid = 'm%d' % i
-                self._mon_map[iid] = p.get('k')
+                k = p.get('k')
+                self._mon_map[iid] = k
+                self._mon_shown.append(k)
                 note = p.get('note') or ''
                 marks = p.get('marks') or []
                 if marks:
@@ -2062,19 +2645,21 @@ class AssistantCenterWindow(tk.Toplevel):
                 roi_v = p.get('lastRoi') if p.get('lastRoi') is not None else p.get('lastRoi1h')
                 rm = monitorRemainMin(_numf(p.get('budget'), 0), _numf(p.get('lastCost'), 0), _numf(p.get('speed'), 0))
                 vals = (
+                    ('☑' if k in self._mon_checked else '☐'),
                     ('已暂停(消失)' if p.get('gone') else mon_status_label(p.get('st'))),
                     p.get('name') or p.get('id') or '',
                     p.get('accountName') or '',
+                    self._mode_text(p),
                     mon_speed_text(p.get('speed')),
                     mon_speed_text(p.get('peak')),
                     ('%.2f' % _numf(p.get('lastDelta'), 0)),
                     ('%g' % _numf(p.get('budget'), 0)) if _numf(p.get('budget'), 0) > 0 else '-',
                     ('%g' % p['lastBid']) if p.get('lastBid') is not None else '-',
                     ('%g' % roi_v) if roi_v is not None else '-',
-                    monitorDurationText(rm) if rm is not None else '-',
+                    _compact_remain(rm),
                     prefix + note,
                 )
-                g = groups.get(p.get('k')) or 'pending'
+                g = groups.get(k) or 'pending'
                 tag = g if g in ('dead', 'slow', 'pending', 'normal') else 'gray'
                 tree.insert('', 'end', iid=iid, values=vals, tags=(tag,))
             if keep and keep in self._mon_map:
@@ -2082,13 +2667,13 @@ class AssistantCenterWindow(tk.Toplevel):
                     tree.selection_set(keep)
                 except Exception:
                     pass
-            tip = ('监控%s · 每 %d 秒联动：后台先采样→采样完成后刷新调控页 · 统计窗口 %d 分钟 · 变慢线 峰速×%d%% · 停流 %d 分钟没涨 · 峰速门槛 %g 元/时'
-                   % ('已启用' if enabled else '已关闭', cfg['intervalSec'], cfg['windowMin'],
+            tip = ('%s · %ds联动 · %d分窗口 · 慢线%d%% · 停流%d分 · 门槛%g元/时'
+                   % ('监控已启用' if enabled else '监控已关闭', cfg['intervalSec'], cfg['windowMin'],
                       _js_round(cfg['slowRatio'] * 100), cfg['deadMin'], cfg['minPeak']))
             if last_sample:
                 tip += ' · 上次采样 ' + _fmt_time(last_sample)
             if last_err:
-                tip += ' · 上次采样失败：' + last_err[:60]
+                tip += ' · 上次失败：' + last_err[:40]
             self.mon_tip.configure(text=tip)
         except Exception:
             try:
@@ -2099,6 +2684,90 @@ class AssistantCenterWindow(tk.Toplevel):
     def set_mon_filter(self, key):
         self.mon_filter = key
         self.refresh_monitor()
+
+    # ── 勾选 / 右键菜单 ──
+    def _on_mon_click(self, e):
+        tree = self.tree_mon
+        try:
+            if tree.identify_region(e.x, e.y) not in ('cell', 'tree'):
+                return None
+            if tree.identify_column(e.x) != '#1':
+                return None
+            iid = tree.identify_row(e.y)
+            k = self._mon_map.get(iid) if iid else None
+            if not k:
+                return None
+            if k in self._mon_checked:
+                self._mon_checked.discard(k)
+            else:
+                self._mon_checked.add(k)
+            vals = list(tree.item(iid, 'values'))
+            if vals:
+                vals[0] = '☑' if k in self._mon_checked else '☐'
+                tree.item(iid, values=vals)
+            return 'break'
+        except Exception:
+            return None
+
+    def _on_mon_dbl(self, e):
+        try:
+            if self.tree_mon.identify_column(e.x) == '#1':
+                return 'break'
+        except Exception:
+            pass
+        self.act_mark()
+
+    def _target_plan_keys(self, click_key=None):
+        valid = set(self._mon_shown)
+        with self.m.lock:
+            valid |= set((_st(self.m)['monitor']['plans'] or {}).keys())
+        checked = [k for k in self._mon_shown if k in self._mon_checked and k in valid]
+        checked += [k for k in self._mon_checked if k not in self._mon_shown and k in valid]
+        if click_key:
+            if click_key in self._mon_checked:
+                return (checked or [click_key])
+            return [click_key]
+        return checked
+
+    def _on_mon_menu(self, e):
+        tree = self.tree_mon
+        iid = tree.identify_row(e.y)
+        if not iid:
+            return
+        try:
+            tree.selection_set(iid)
+        except Exception:
+            pass
+        k = self._mon_map.get(iid)
+        keys = self._target_plan_keys(k)
+        if not keys:
+            return
+        m = self.m
+        menu = tk.Menu(self, tearoff=0, bg='#FFFFFF', fg=m.TEXT, activebackground=m.BRAND_SOFT,
+                       activeforeground=m.TEXT, font=(m.F_UI, 9), bd=0, relief='flat')
+        menu.add_command(label='重建所选计划（按原类型同名同值 → 追投队列）  [%d]' % len(keys),
+                         command=lambda ks=keys: self.act_rebuild(ks))
+        menu.add_separator()
+        menu.add_command(label='删除所选计划（仅从监控列表移除）  [%d]' % len(keys),
+                         command=lambda ks=keys: self.act_delete_plans(ks))
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def act_check_all(self):
+        for k in self._mon_shown:
+            self._mon_checked.add(k)
+        self.refresh_monitor()
+        self.set_status('已勾选当前列表 %d 条计划；右键可批量重建 / 删除' % len(self._mon_shown))
+
+    def act_uncheck_all(self):
+        self._mon_checked.clear()
+        self.refresh_monitor()
+        self.set_status('已取消全部勾选')
 
     def refresh_records(self):
         m = self.m
@@ -2112,6 +2781,8 @@ class AssistantCenterWindow(tk.Toplevel):
             keep = sel[0] if sel else None
             tree.delete(*tree.get_children())
             for rec in recs:
+                if self.rec_acct and str(rec.get('accountKey') or '') != self.rec_acct:
+                    continue
                 mats = rec.get('materialIds') or []
                 hay = ' '.join([str(rec.get('name') or ''), str(rec.get('planId') or ''), str(rec.get('accountName') or ''),
                                 ' '.join(mats)]).lower()
@@ -2168,7 +2839,7 @@ class AssistantCenterWindow(tk.Toplevel):
                 return
             with self.m.lock:
                 st = _st(self.m)
-                res = search_records(st, ids, 'all' if self.search_all.get() else 'any')
+                res = search_records(st, ids, 'all' if self.search_all.get() else 'any', account=self.search_acct)
             for i, item in enumerate(res):
                 rec = item['record']
                 f = rec.get('fields') or {}
@@ -2176,8 +2847,9 @@ class AssistantCenterWindow(tk.Toplevel):
                         clean_number(f.get('budget')) or '-', clean_number(f.get('roi')) or clean_number(f.get('roi1h')) or '-',
                         clean_number(f.get('bid')) or '-', rec.get('planId') or '-')
                 tree.insert('', 'end', iid='s%d' % i, values=vals)
-            self.search_info.configure(text='命中 %d 条任务（输入 %d 个素材ID，%s）' % (
-                len(res), len(ids), '交集' if self.search_all.get() else '任一命中'))
+            self.search_info.configure(text='命中 %d 条任务（输入 %d 个素材ID，%s%s）' % (
+                len(res), len(ids), '交集' if self.search_all.get() else '任一命中',
+                ('，账号：' + self.search_acct_var.get()) if self.search_acct else ''))
         except Exception:
             pass
 
@@ -2200,7 +2872,7 @@ class AssistantCenterWindow(tk.Toplevel):
                 if mode == 'volume':
                     mtxt = '放量追投'
                 else:
-                    mtxt = '控成本·' + ('ROI' if q.get('optimize') == 'roi' else '出价') if False else ('控成本ROI' if q.get('optimize') == 'roi' else '控成本出价')
+                    mtxt = '控成本ROI' if q.get('optimize') == 'roi' else '控成本出价'
                 v = q.get('values') or {}
                 vb = []
                 if v.get('budget'):
@@ -2314,30 +2986,76 @@ class AssistantCenterWindow(tk.Toplevel):
         self.refresh_logs()
         self.set_status(('已标记为待删计划：' if on else '已取消待删标记：') + name[:24])
 
-    def act_rebuild(self):
-        p = self._sel_plan()
-        if not p:
-            return
-        with self.m.lock:
-            st = _st(self.m)
-            rid = p.get('recId') or _find_record_id(st, p.get('name') or '', p.get('accountKey') or '', p.get('browserId') or '')
-            rec = st['records'].get(rid) if rid else None
-        if rec is None:
-            messagebox.showinfo('还没有对应的任务记录', '这条计划还没有对应的任务记录。\n\n请先在追投任务列表页点「任务记录 → 采集当前页」采集后再重建。', parent=self)
-            return
-        q = request_add_queue(self.app, self.m, rid, 'cost', 'auto')
-        if q is not None:
-            now = _now_ms()
-            with self.m.lock:
-                p2 = _st(self.m)['monitor']['plans'].get(p.get('k'))
-                if p2 is not None:
-                    p2['rebuiltAt'] = now
-                    _push_mark(p2, {'t': now, 'auto': False, 'type': 'rebuild', 'label': '重建计划',
-                                    'text': '重建计划 → 已加入追投队列（控成本·%s）' % ('ROI' if q.get('optimize') == 'roi' else '出价')})
+    def act_rebuild(self, keys=None):
+        """重建所选计划：按每条计划原本的 放量 / 控成本ROI / 控成本出价 + 原计划名称、原值 加入追投队列。"""
+        if keys is None:
+            keys = self._target_plan_keys()
+        elif isinstance(keys, str):
+            keys = [keys]
+        keys = list(keys or [])
+        if not keys:
+            self.set_status('先勾选要重建的计划（第一列 ☐ → ☑），或右键某一行选「重建所选计划」', warn=True)
+            return []
+        ok = []
+        errs = []
+        for k in keys:
+            q, msg = rebuild_plan(self.m, k)
+            if q is not None:
+                ok.append(q)
+            else:
+                errs.append(msg or '重建失败')
+        if ok:
+            names = '、'.join('%s（%s）' % ((q.get('name') or '')[:16], '放量' if q.get('mode') == 'volume' else ('控成本·' + ('ROI' if q.get('optimize') == 'roi' else '出价'))) for q in ok[:6])
+            _log(self.m, 'info', '按原类型重建计划 · 已加入追投队列 %d 条' % len(ok),
+                 names + (' 等' if len(ok) > 6 else '') + '；同名同值（预算 / ROI 或出价 / 时长），只入队，到「追投队列」执行（不会自动提交）')
             self.m.save_snapshot()
-            self.refresh_monitor()
-            _log(self.m, 'info', '重建并加入追投队列 · %s' % (p.get('name') or ''), '只入队、不自动提交；到「追投队列」页执行（页面勾素材 → 点追投 → 填数）')
-            self.set_status('已重建并加入追投队列：%s（到「追投队列」页执行）' % (p.get('name') or '')[:24])
+        if errs:
+            _log(self.m, 'warn', '部分计划重建未加入队列', '；'.join(errs[:6]))
+        self.refresh_monitor()
+        self.refresh_queue()
+        self.refresh_logs()
+        if ok and not errs:
+            self.set_status('已按原类型同名重建 %d 条计划并加入追投队列（到「追投队列」页执行，绝不自动提交）' % len(ok))
+        elif ok:
+            self.set_status('已重建 %d 条并加入队列；%d 条未加入：%s' % (len(ok), len(errs), errs[0][:80]), warn=True)
+        else:
+            self.set_status('重建未加入队列：' + (errs[0] if errs else '失败')[:140], warn=True)
+        return ok
+
+    def act_delete_plans(self, keys=None):
+        """删除所选计划：仅从本软件「计划监控」列表移除，不动千川页面、不删任务记录。"""
+        if keys is None:
+            keys = self._target_plan_keys()
+        elif isinstance(keys, str):
+            keys = [keys]
+        keys = list(keys or [])
+        if not keys:
+            self.set_status('先勾选要删除的计划（第一列 ☐ → ☑），或右键某一行选「删除所选计划」', warn=True)
+            return []
+        names = []
+        with self.m.lock:
+            plans = _st(self.m)['monitor']['plans']
+            for k in keys:
+                p = plans.get(k)
+                if p:
+                    names.append(p.get('name') or p.get('id') or str(k))
+        if not names:
+            self.set_status('所选计划已不在监控列表里', warn=True)
+            return []
+        sample = '、'.join(x[:18] for x in names[:5]) + (' 等' if len(names) > 5 else '')
+        if not messagebox.askyesno('删除所选计划',
+                                   '从「计划监控」列表移除所选 %d 条计划？\n%s\n\n只删除本软件的监控记录：不动千川页面、不删任务记录（任务记录可在「任务记录」页单独删除）。' % (len(names), sample),
+                                   parent=self):
+            return []
+        removed = delete_plans(self.m, keys)
+        for k in keys:
+            self._mon_checked.discard(k)
+        if removed:
+            _log(self.m, 'info', '删除计划（仅从监控列表移除）', '、'.join(removed[:8]) + (' 等 %d 条' % len(removed) if len(removed) > 8 else ''))
+        self.refresh_monitor()
+        self.refresh_logs()
+        self.set_status('已从计划监控列表移除 %d 条计划（未改动千川页面）' % len(removed))
+        return removed
 
     def act_clear_mon(self):
         if not messagebox.askyesno('清空监控', '清空「计划监控」里的全部计划与采样数据？\n（不影响任务记录与追投队列）', parent=self):
@@ -2345,6 +3063,7 @@ class AssistantCenterWindow(tk.Toplevel):
         with self.m.lock:
             st = _st(self.m)
             st['monitor'] = {'plans': {}, 'byAcc': {}}
+        self._mon_checked.clear()
         _log(self.m, 'info', '清空计划监控', '已清空全部监控计划与采样数据')
         self.m.save_snapshot()
         self.refresh_monitor()
@@ -2506,6 +3225,7 @@ class AssistantCenterWindow(tk.Toplevel):
         if not self.alive():
             return
         try:
+            self.refresh_browsers()
             self.refresh_monitor()
             self.refresh_queue()
             self.refresh_logs()
@@ -2514,10 +3234,12 @@ class AssistantCenterWindow(tk.Toplevel):
         self.after(2500, self._tick)
 
 
+
 def open_center(app, mod):
     """软件顶部「🛠 追投助手」→ 打开追投助手中心（已打开则切到前面）。"""
     global M
     M = mod
+    _sync_theme(mod)
     w = getattr(app, 'asst_win', None)
     try:
         if w is not None and w.alive():
