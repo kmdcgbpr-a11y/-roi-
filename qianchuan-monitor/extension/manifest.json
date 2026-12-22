@@ -1,19 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "千川调控预算监控 - 数据采集",
-  "version": "1.11.1",
-  "description": "读取巨量千川后台的调控预算与调控消耗、顶部户信息（可用余额/日预算/投放模式）与当前千川户绑定的在投直播间；另采集调控表「调控支付ROI」列（供软件里独立的 ROI 预警规则判定：可设消耗前提、ROI 阈值、比上一轮下降）；按「Chrome 个人资料 + 标签分组」分别识别直播间（同一 Chrome 个人资料内一个标签分组=一个直播间，不在分组里的按户ID区分；不同 Chrome 个人资料各自独立识别，各自上报余额、直播间、计划条数，互不混入）；每 5 分钟自动采集一轮，每轮先把监控页 F5 刷新再读取，开始刷新前先发本轮心跳；仅监控调控中的追投计划（控成本追投/放量追投），按追投方式统计每个账号的控成本/放量计划条数；未检测到的数据立即清空、不沿用上一轮旧值；每次上报带扩展版本号，软件顶部「自动更新扩展」只更新在线浏览器、不会打开已关闭的浏览器；仅在本机运行，不上传任何数据。支持「直播间设置」勾选监控网页：仅刷新、采集、改动已勾选的千川监控页，其余网页只读识别为候选供勾选（不刷新不改动）。",
+  "name": "千川调控预算监控 - 数据采集（含追投批量助手）",
+  "version": "1.12.0",
+  "description": "千川调控预算监控配套扩展 + 集成「千川追投批量助手 v1.14.0」。监控部分：读取千川调控预算/调控消耗/调控支付ROI、户信息与在投直播间，按 Chrome 个人资料+标签分组识别直播间，每 5 分钟自动刷新采集，支持直播间网址绑定与勾选监控网页。追投助手部分（原同事扩展）：千川页面右下角「追投」悬浮面板与完整工作台——按素材ID批量勾选素材、自动点追投并填数据（绝不点提交）、追投队列、素材搜索、任务记录/保护、账户看板、流速监控（停流/变慢/动作标注/待删素材）；数据只存本机浏览器扩展存储，不上传任何服务器。",
   "permissions": [
     "tabs",
     "tabGroups",
     "windows",
     "alarms",
     "storage",
-    "scripting"
+    "scripting",
+    "activeTab",
+    "clipboardWrite"
   ],
   "host_permissions": [
     "https://qianchuan.jinritemai.com/*",
-    "http://127.0.0.1:8765/*"
+    "http://127.0.0.1:8765/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -26,6 +30,19 @@
   "content_scripts": [
     {
       "matches": [
+        "https://qianchuan.jinritemai.com/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "assistant/content/page-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
         "https://qianchuan.jinritemai.com/*"
       ],
       "js": [
@@ -33,6 +50,48 @@
       ],
       "run_at": "document_idle",
       "all_frames": false
+    },
+    {
+      "matches": [
+        "https://qianchuan.jinritemai.com/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "assistant/content/core.js",
+        "assistant/content/panel-style.js",
+        "assistant/content/search-select.js",
+        "assistant/content/dom.js",
+        "assistant/content/panel.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "minimum_chrome_version": "111",
+  "action": {
+    "default_title": "千川追投批量助手（已集成到千川调控预算监控）",
+    "default_popup": "assistant/popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "assistant/workbench.html",
+        "assistant/workbench.css",
+        "assistant/workbench.js",
+        "assistant/content/core.js",
+        "assistant/content/search-select.js"
+      ],
+      "matches": [
+        "https://qianchuan.jinritemai.com/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ]
     }
   ]
 }

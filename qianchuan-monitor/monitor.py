@@ -161,7 +161,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.11.1'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.12.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -177,7 +177,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.11.1'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.12.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -1010,6 +1010,23 @@ def enqueue_activate(tab_id, browser_id='', monitor_key='', url='', name=''):
             'name': name or '',
             'url': url or '',
             'tab_id': tab_id,
+        }
+        store['commands'].append(cmd)
+        store['commands'] = [c for c in store['commands']
+                             if time.time() - c['ts'] < 300][-30:]
+    return cmd
+
+
+def enqueue_assistant(action, browser_id, name=''):
+    """软件「🛠 追投助手」入口：让指定浏览器的扩展打开追投工作台（assistant_open）或打开 / 收起页面追投面板（assistant_toggle）。
+    追投助手（原同事的「千川追投批量助手」）已合并进扩展；它的数据存在各自浏览器的扩展存储里，所以按浏览器下发。"""
+    with lock:
+        store['cmd_seq'] += 1
+        cmd = {
+            'seq': store['cmd_seq'], 'action': action, 'ts': time.time(),
+            'fullscreen': False, 'maximized': False,
+            'browserId': browser_id or '',
+            'name': name or '',
         }
         store['commands'].append(cmd)
         store['commands'] = [c for c in store['commands']
@@ -3683,6 +3700,23 @@ class Handler(BaseHTTPRequestHandler):
                     log('扩展跳转监控网页失败：%s（%s）'
                         % (name or (title or '监控网页')[:70],
                            '该标签可能已关闭' if payload.get('reason') == 'tab-closed' else (payload.get('reason') or '未知原因')))
+            elif payload.get('action') == 'assistant_open':
+                if payload.get('ok'):
+                    log('追投助手工作台已打开：%s（%s）'
+                        % (name or '追投工作台', '新开标签' if payload.get('created') else '切到已打开的工作台'))
+                else:
+                    log('打开追投工作台失败：%s（%s）' % (name or '', payload.get('reason') or '未知原因'))
+            elif payload.get('action') == 'assistant_toggle':
+                if payload.get('ok'):
+                    log('追投助手页面面板已%s：%s（标签 #%s）'
+                        % ('收起' if payload.get('minimized') else '展开', name or '千川页面', payload.get('tab_id') or ''))
+                else:
+                    _rsn = payload.get('reason') or '未知原因'
+                    if _rsn == 'no-qianchuan-tab':
+                        _rsn = '这个浏览器里没有打开千川页面'
+                    elif _rsn == 'assistant-not-ready':
+                        _rsn = '追投助手脚本还没就绪，请在千川页面按 F5 刷新后再点'
+                    log('打开追投助手页面面板失败：%s（%s）' % (name or '', _rsn))
             elif payload.get('focused'):
                 log('扩展已定位并圈选：%s%s' % (name or title or '目标任务',
                     '（浏览器已最大化）' if payload.get('maximized') else
@@ -6100,6 +6134,119 @@ class LiveRoomSettingsWindow(tk.Toplevel):
             pass
         self.destroy()
 
+class AssistantWindow(tk.Toplevel):
+    """追投助手（已集成进本软件扩展的「千川追投批量助手」）：选择直播间所在浏览器，
+    打开完整工作台（账户看板 / 任务记录 / 素材搜索 / 追投队列 / 流速监控 / 日志 / 设置 / 数据备份）
+    或打开 / 收起该浏览器当前千川页面的「追投」悬浮面板。"""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.title('追投助手 · 千川追投批量助手')
+        apply_icon(self)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.resizable(False, False)
+        self._build()
+        self.update_idletasks()
+        w = 820
+        h = max(360, min(self.winfo_reqheight(), 760))
+        _center_popup(self, parent, w, h)
+        self.protocol('WM_DELETE_WINDOW', self.destroy)
+        self.bind('<Escape>', lambda e: self.destroy())
+
+    def _build(self):
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(fill='both', expand=True, padx=22, pady=(18, 10))
+        tk.Label(wrap, text='追投助手 · 千川追投批量助手', font=(F_UI, 13, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
+        tk.Label(wrap, text='同事做的「千川追投批量助手」已合并进本软件的浏览器扩展，不用再单独安装。\n'
+                            '助手的数据（任务记录、追投队列、流速监控等）保存在每个浏览器各自的扩展里：\n'
+                            '请选择直播间所在浏览器，再打开完整工作台或页面上的「追投」悬浮面板。',
+                 font=(F_UI, 9), fg=MUTED, bg=BG, justify='left', wraplength=760).pack(anchor='w', pady=(3, 10))
+
+        b1 = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        b1.pack(fill='both', expand=True)
+        inner = tk.Frame(b1, bg=SURFACE)
+        inner.pack(fill='both', expand=True, padx=12, pady=10)
+        rows = []
+        with lock:
+            now = time.time()
+            for k, m in store['monitors'].items():
+                if not isinstance(m, dict):
+                    continue
+                bid = str(m.get('browser_id') or '')
+                rows.append({
+                    'key': k,
+                    'label': mon_display(m) or '未命名直播间',
+                    'profile': str(m.get('profile_name') or '') or ('浏览器 ' + (bid[-6:] or '-')),
+                    'online': mon_is_online(m, now),
+                    'ext': str(m.get('ext_ver') or ''),
+                    'acct': str(m.get('acct') or ''),
+                })
+        rows.sort(key=lambda r: (0 if r['online'] else 1, r['label'], r['profile']))
+        if not rows:
+            tk.Label(inner, text='还没有已保存的直播间。先在浏览器打开千川后台「投放管理 → 调控」页并启用本扩展，软件会自动识别直播间。',
+                     font=(F_UI, 9), fg=DIM, bg=SURFACE, justify='left', wraplength=720).pack(anchor='w')
+        for r in rows:
+            self._row(inner, r)
+
+        self.status_l = tk.Label(self, text='', font=(F_UI, 9), fg=MUTED, bg=BG, anchor='w')
+        self.status_l.pack(fill='x', padx=22, pady=(4, 2))
+        brow = tk.Frame(self, bg=BG)
+        brow.pack(fill='x', padx=22, pady=(0, 16))
+        _mini_btn(brow, '关闭', self.destroy).pack(side='right')
+        tk.Label(brow, text='也可以直接在千川页面右下角点「追投」小球，或点浏览器工具栏的扩展图标。',
+                 font=(F_UI, 8), fg=DIM, bg=BG).pack(side='left')
+
+    def _row(self, parent, r):
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill='x', pady=4)
+        # 先占住右侧按钮，避免文字把它挤出边界
+        b2 = _mini_btn(row, '页面追投面板', lambda rr=r: self._act('toggle', rr))
+        b2.pack(side='right', padx=(6, 2))
+        b1 = _mini_btn(row, '完整工作台', lambda rr=r: self._act('open', rr))
+        b1.pack(side='right', padx=(6, 0))
+        txt = tk.Frame(row, bg=SURFACE)
+        txt.pack(side='left', fill='x', expand=True)
+        l1 = tk.Frame(txt, bg=SURFACE)
+        l1.pack(fill='x')
+        tk.Label(l1, text=r['label'][:30], font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE).pack(side='left')
+        tk.Label(l1, text=' 在线 ' if r['online'] else ' 离线 ', font=(F_UI, 8),
+                 fg=('#1F7A4D' if r['online'] else DIM), bg=('#E8F7EF' if r['online'] else SURFACE2),
+                 padx=3).pack(side='left', padx=(6, 0))
+        if r['ext']:
+            tk.Label(l1, text='  扩展 %s' % r['ext'], font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(side='left')
+        tk.Label(txt, text='浏览器：%s' % r['profile'], font=(F_UI, 8), fg=MUTED, bg=SURFACE,
+                 anchor='w').pack(anchor='w')
+        self._rows = getattr(self, '_rows', [])
+        self._rows.append(r)
+
+    def _set_status(self, text, warn=False):
+        try:
+            self.status_l.configure(text=text, fg=(ACCENT_D if warn else '#2F6F4F'))
+        except Exception:
+            pass
+
+    def _act(self, kind, r):
+        key = r.get('key') or ''
+        with lock:
+            m = store['monitors'].get(key)
+            online = bool(m and mon_is_online(m))
+        if not online:
+            self._set_status('⚠「%s」的浏览器当前不在线 —— 先打开它（或在里面刷新千川页面）后再打开追投助手。' % r.get('label'), warn=True)
+            return
+        cmd, msg = self.app.assistant_action(kind, key)
+        if cmd is None:
+            self._set_status('⚠ ' + (msg or '发送失败'), warn=True)
+            return
+        if kind == 'open':
+            self._set_status('已发送指令 #%d：%s 的浏览器将打开「追投工作台」（已打开会直接切过去）'
+                             % (cmd['seq'], r.get('profile')))
+        else:
+            self._set_status('已发送指令 #%d：%s 的浏览器将打开 / 收起当前千川页面的「追投」面板'
+                             % (cmd['seq'], r.get('profile')))
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -6249,10 +6396,13 @@ class App(tk.Tk):
         # 一键识别：扫描本机装了本扩展的浏览器个人资料，并请它们扫描当前打开的千川网页来区分直播间
         self.scan_btn = Btn(acc_head, '🔍 一键识别', self.scan_browsers_identify, width=8)
         self.scan_btn.pack(side='right', padx=(0, 8))
+        # 追投助手：已集成同事的「千川追投批量助手」（按直播间所在浏览器打开完整工作台 / 页面追投面板）
+        self.asst_btn = Btn(acc_head, '🛠 追投助手', self.open_assistant_dialog, width=9)
+        self.asst_btn.pack(side='right', padx=(0, 8))
         self._ext_update = None      # 正在进行的自动更新任务状态（见 auto_update_extensions）
         self._ext_gen = 0            # 自动更新轮次编号：旧轮次的回调自动作废
         self._ext_update_at = 0
-        self.acc_hint = tk.Label(acc_head, text='已保存的账号可删除；未打开的点「开始监控」即可',
+        self.acc_hint = tk.Label(acc_head, text='账号可删除；未打开的点「开始监控」',
                                  font=(F_UI, 9), fg=MUTED, bg=BG)
         self.acc_hint.pack(side='left', padx=(10, 0))
 
@@ -6898,6 +7048,31 @@ class App(tk.Tk):
             % (name or (url[:60] if url else '监控网页'), (browser_id or '')[-6:] or '-', tid, cmd['seq']))
         return cmd
 
+    def open_assistant_dialog(self):
+        """顶部「🛠 追投助手」：打开已集成的千川追投批量助手入口（按浏览器选择 完整工作台 / 页面追投面板）。"""
+        try:
+            AssistantWindow(self, self)
+        except Exception:
+            write_crash_log('open_assistant_dialog:\n' + traceback.format_exc())
+
+    def assistant_action(self, kind, key):
+        """给指定直播间的浏览器发追投助手指令：kind='open' 打开完整工作台，'toggle' 打开 / 收起页面追投面板。"""
+        with lock:
+            mon = store['monitors'].get(key)
+            if not mon:
+                return None, '找不到该直播间'
+            bid = str(mon.get('browser_id') or '')
+            if not mon_is_online(mon):
+                return None, '该直播间浏览器当前离线'
+            label = mon_display(mon)
+        action = 'assistant_open' if kind == 'open' else 'assistant_toggle'
+        cmd = enqueue_assistant(action, bid, label)
+        if kind == 'open':
+            log('追投助手：已通知 %s 的浏览器打开完整工作台 · 指令 #%d' % (label, cmd['seq']))
+        else:
+            log('追投助手：已通知 %s 的浏览器打开 / 收起页面追投面板 · 指令 #%d' % (label, cmd['seq']))
+        return cmd, ''
+
     def _startup_update_check(self):
         """启动后自动检测一次 GitHub 是否有新版本（后台线程，不阻塞界面；可在设置里关掉）。"""
         try:
@@ -7167,6 +7342,11 @@ class App(tk.Tk):
             '  相同直播间调控页都会列出来，按来源浏览器分组，标记「已标记调控监控页 / 候选」「标签 #号」「已勾选 / 未勾选」；点「跳转」或点网页标题\n'
             '  = 切到那个浏览器里那张网页并置前（不刷新、不改动）；③ 勾选监控网页 —— 扩展只刷新、采集、改动已勾选的网页（取消勾选后该网页不再 F5、\n'
             '  不自动切「今天 / 调控中」、不圈选、不采集）；同网址多开时可只勾其中几张；全部勾选或留空 = 不限制（默认刷新全部监控页）。\n'
+            '· 追投助手（顶部「🛠 追投助手」；已集成同事的「千川追投批量助手 v1.14.0」，不用再单独装扩展）：\n'
+            '  窗口里按直播间列出各自浏览器，点「完整工作台」= 在该浏览器新开 / 切到追投工作台（账户看板 / 任务记录 / 素材搜索 /\n'
+            '  追投队列 / 流速监控 / 日志 / 设置 / 数据备份）；点「页面追投面板」= 在该浏览器当前千川页打开 / 收起右下角「追投」\n'
+            '  悬浮面板（也可以直接点千川页面右下角「追投」小球，或点浏览器工具栏的扩展图标）。助手按素材ID勾选素材、帮点追投并\n'
+            '  填预算 / ROI / 出价 / 时长 / 任务名，但绝不点提交；数据只存在各自浏览器的扩展里，不上传任何服务器。\n'
             '【⚙ 设置（所有规则设置归类在这里：主界面「预警规则」卡片 → 右侧「⚙ 设置」按钮）】\n'
             '· 设置窗口左侧分 7 类：① 预算预警规则  ② 调控支付ROI规则  ③ 流速推荐重建  ④ 预警效果  ⑤ 音效设置  ⑥ 通用设置  ⑦ 版本与更新；\n'
             '  主界面「预警规则」卡片始终显示当前生效的全部规则摘要，改完立即生效。\n'
