@@ -166,7 +166,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.14.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.14.1'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -182,7 +182,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.14.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.14.1'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -920,6 +920,8 @@ def enqueue_command(row, action='focus', maximized=True):
             'acct': _m0.get('acct') or '',   # 同浏览器多账号：扩展据此定位到该账号的调控页标签
             # 直接告诉扩展要切到哪个标签：就是正在监控的那个调控计划列表标签
             'tab_id': _pick_monitor_tab(row),
+            # 兜底：万一该浏览器的千川标签都不在调控页（停在素材/追投任务页），扩展用它新开调控页再定位
+            'monitor_url': (monitor_entry_url(_m0) if _m0 else ''),
             'room': row.get('live') or row.get('account') or '',
             'id': row.get('id', ''),
             'name': row.get('name', ''),
@@ -3741,6 +3743,9 @@ class Handler(BaseHTTPRequestHandler):
                     log('扩展跳转监控网页失败：%s（%s）'
                         % (name or (title or '监控网页')[:70],
                            '该标签可能已关闭' if payload.get('reason') == 'tab-closed' else (payload.get('reason') or '未知原因')))
+            elif payload.get('action') == 'focus' and payload.get('created'):
+                log('原千川标签都不在调控页 → 已新开调控页标签并定位、保持最大化：%s（指令 #%s）'
+                    % (name or '', payload.get('seq') or ''))
             elif payload.get('action') == 'assistant_open':
                 if payload.get('ok'):
                     log('追投助手工作台已打开：%s（%s）'

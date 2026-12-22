@@ -126,7 +126,7 @@ function postAck(obj) {
 /* ── 只探测页面类型（不操作页面） ─────────────────────────── */
 
 async function probeTab(tabId) {
-  try { ensureAssistantSoon(tabId); } catch (_) {}
+  // v1.14.1：探测监控页面时不再顺带注入追投助手引擎（助手在 asst_run 时才按需注入，避免众多标签并发注入拖慢跳转）
   // 刚刷新完的页面内容脚本可能还在初始化：先重试一次 ping，再补注入，避免重复注入两份脚本
   for (let i = 0; i < 2; i++) {
     try {
@@ -996,54 +996,75 @@ async function handleCommand(cmd) {
   let tabs = [];
   try { tabs = await chrome.tabs.query({}); } catch (_) {}
   const qc = tabs.filter(t => t.url && t.url.includes(HOST));
-
-  // 只选「非详情页的调控表格页」作为目标（投放管理列表）；绝不操作素材/详情等其他页面
-  const infos = await Promise.all(qc.map(async t => ({ t, pr: await probeTab(t.id) })));
-  // 监控页认定：有调控任务表格，且满足其一：① 非详情页 ② 详情页正停在「调控」子标签
-  // （素材/数据等子标签即使表格里有相似列也不算；不点击/不切换任何标签）
-  // 推广管理(/brand_bid/)等非投放管理模块即使有表也不采集
-  // 详情页判定更稳：当前子标签是「调控」(tkActive) 或表头带「任务名称/计划名称」(hasName，素材表没有) 才算
   const isMon = (t, pr) => !!(pr && pr.hasTable && (!pr.detail || pr.tkActive || pr.hasName) && !/\/brand_bid\//.test(t.url || ''));
-  const monitors = infos.filter(x => isMon(x.t, x.pr));
-  monitors.sort((a, b) => monitorRank(b.t, b.pr) - monitorRank(a.t, a.pr));
-  // 软件会把「正在监控的调控列表标签」的 tab_id 带过来：优先激活那一个，保证切到的就是
-  // 监控中的计划列表页（而不是同浏览器里其他千川标签）
-  let target = null;
-  if (cmd.tab_id != null) {
-    target = monitors.find(x => x.t.id === cmd.tab_id) || null;
-  }
-  if (!target && cmd.acct) {
-    // 同浏览器多账号：按账号 / 标签分组定位到对应那张监控页，绝不切到别的账号页面
-    const wantAcct = String(cmd.acct);
-    target = monitors.find(x => {
-      const a = String((x.pr && x.pr.account && x.pr.account.aavid) || '');
-      const gg = (x.t.groupId != null && x.t.groupId >= 0) ? ('g:' + x.t.groupId) : '';
-      if (gg && gg === wantAcct) return true;
-      if (!a) return false;
-      // a:<户ID> 与旧格式 a:<户ID>|g:<分组名> 都能对上
-      return wantAcct === ('a:' + a) || wantAcct.indexOf('a:' + a + '|') === 0;
-    }) || null;
-    // 按标签分组名匹配（acct = g:<分组名>）
-    if (!target && wantAcct.indexOf('g:') === 0) {
-      const wantTitle = wantAcct.slice(2);
-      for (const x of monitors) {
-        const gid = (x.t.groupId != null && x.t.groupId >= 0) ? x.t.groupId : -1;
-        if (gid < 0) continue;
-        try {
-          const tg = await chrome.tabGroups.get(gid);
-          if (tg && String(tg.title || '').trim() === wantTitle) { target = x; break; }
-        } catch (_) {}
-      }
+  const wantFull = cmd.maximized !== false;    // 默认：定位后保持浏览器最大化（普通最大化，不按 F11 全屏）
+  const quickProbe = async (t, ms) => {
+    try {
+      const r = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'probe' }), ms || 1500, 'qprobe');
+      return (r && r.ok) ? r : null;
+    } catch (_) { return null; }
+  };
+  let target = null, probedOk = false, createdNew = false;
+  // ① 软件指定了「正在监控的那张调控列表标签」：只探它一个（快），成立就直接用，不再等全部千川标签探测
+  const cmdTab = (cmd.tab_id != null) ? (qc.find(x => x.id === cmd.tab_id) || null) : null;
+  if (cmdTab) {
+    const pr = await quickProbe(cmdTab, 1800);
+    if (pr) {
+      if (isMon(cmdTab, pr)) { target = { t: cmdTab, pr: pr }; probedOk = true; }
+    } else {
+      // 页面正在加载 / 刷新 / 内容脚本未就绪：仍优先用这张监控标签（后面补注入内容脚本），不再空等其它标签
+      target = { t: cmdTab, pr: null };
     }
   }
-  if (!target) target = monitors[0];
+  // ② 没指定 / 指定的标签已不是调控页：按「同账号标签分组 → 活动/标题更像调控页」短超时逐个探测，找到第一个就停
+  if (!target) {
+    const wantAcct = String(cmd.acct || '');
+    const rank = t => {
+      let s = 0;
+      const u = t.url || '';
+      if (t.active) s += 30;
+      if (/\/uni-prom\/detail/.test(u)) s += 20;
+      if (/\/uni-prom(\?|$)/.test(u)) s += 10;
+      if (/brand_bid/.test(u)) s -= 50;
+      return -s;
+    };
+    const order = qc.slice().sort((a, b) => rank(a) - rank(b));
+    const grpTabs = [];
+    if (wantAcct.indexOf('g:') === 0) {
+      const wantTitle = wantAcct.slice(2);
+      for (const x of qc) {
+        const gid = (x.groupId != null && x.groupId >= 0) ? x.groupId : -1;
+        if (gid < 0) continue;
+        try { const tg = await chrome.tabGroups.get(gid); if (tg && String(tg.title || '').trim() === wantTitle) grpTabs.push(x); } catch (_) {}
+      }
+    }
+    const seen = {}; const tries = [];
+    grpTabs.concat(order).forEach(x => { if (!seen[x.id]) { seen[x.id] = 1; tries.push(x); } });
+    for (const t of tries.slice(0, 10)) {
+      const pr = await quickProbe(t, 1200);
+      if (pr && isMon(t, pr)) { target = { t: t, pr: pr }; probedOk = true; break; }
+    }
+  }
+  // ③ 兜底：所有千川标签都停在素材 / 追投任务等非调控页时，用软件带来的监控地址新开一个调控页标签再定位
+  if (!target) {
+    const murl = String(cmd.monitor_url || '');
+    if (/^https?:\/\//.test(murl)) {
+      try {
+        const opt = { url: murl, active: true };
+        const anyQc = qc[0];
+        if (anyQc && anyQc.windowId != null) opt.windowId = anyQc.windowId;
+        const nt = await chrome.tabs.create(opt);
+        target = { t: nt, pr: null };
+        createdNew = true;
+      } catch (_) {}
+    }
+  }
   if (!target) {
     pendingHighlight = null; pendingTabId = null; pendingAt = 0; pendingFull = false; pendingWinId = null;
     postAck({ seq: cmd.seq, ok: false, focused: false, reason: 'no-monitor-tab', name: cmd.name, title: '未找到已打开的调控页面' });
     return;
   }
 
-  const wantFull = cmd.maximized !== false;    // 默认：定位后保持浏览器最大化（普通最大化，不按 F11 全屏）
   pendingHighlight = cmd;
   pendingTabId = target.t.id;
   pendingAt = Date.now();
@@ -1052,31 +1073,48 @@ async function handleCommand(cmd) {
   // 记住该账号的红色名单与它所在的标签：定时 F5 刷新后只给这个标签恢复页面横幅与圈选
   hlByMon[String(cmd.monitor || ('tab:' + target.t.id))] = { tabId: target.t.id, cmd };
 
-  // 1) 先把目标标签设为激活，再把标签所在窗口聚焦并确保全屏（只动这个窗口，不碰其他浏览器窗口）
+  // 1) 先把目标标签设为激活，再把标签所在窗口聚焦并确保最大化（只动这个窗口，不碰其他浏览器窗口）
   try { await chrome.tabs.update(target.t.id, { active: true }); } catch (_) {}
   const fw = await focusWindow(target.t.windowId, wantFull);
   const focused = !!fw.focused;
 
-  // 2) 内容脚本缺失时补注入；失败则回报原因
-  const ready = await ensureContent(target.t.id);
+  // 2) 内容脚本：刚 probe 通就不用再确认；新开标签等加载完成后再注入
+  let ready = probedOk;
   if (!ready) {
+    if (createdNew) {
+      const loaded = await new Promise(res => {
+        let done = false;
+        const fin = v => { if (done) return; done = true; try { chrome.tabs.onUpdated.removeListener(onU); } catch (_) {} res(v); };
+        const onU = (id, info) => { if (id === target.t.id && info && info.status === 'complete') fin(true); };
+        try { chrome.tabs.onUpdated.addListener(onU); } catch (_) {}
+        setTimeout(() => fin(false), 16000);
+      });
+      ready = loaded ? await ensureContent(target.t.id) : false;
+    } else {
+      ready = await ensureContent(target.t.id);
+    }
+  }
+  if (!ready && !createdNew) {
     pendingHighlight = null; pendingTabId = null; pendingAt = 0; pendingFull = false; pendingWinId = null;
     postAck({ seq: cmd.seq, ok: false, focused: false, reason: 'inject-failed', name: cmd.name, title: target.t.title || '' });
     return;
+  }
+  if (createdNew) {
+    postAck({ seq: cmd.seq, ok: true, action: 'focus', focused: focused, created: true,
+              maximized: fw.state === 'maximized', winState: fw.state || '', tab_id: target.t.id,
+              name: cmd.name || '', title: '原标签不在调控页 → 已新开调控页并定位' });
   }
 
   // 3) 页面切换/渲染需要时间：立即发一次；若 1.2 秒后还没确认（页面刚跳转导致内容脚本被卸载）再补发
   setTimeout(() => {
     if (pendingAlive() && pendingHighlight.seq === cmd.seq) sendHighlight(target.t.id, cmd);
-  }, 150);
+  }, createdNew ? 400 : 150);
   setTimeout(() => {
     if (pendingAlive() && pendingHighlight.seq === cmd.seq) sendHighlight(target.t.id, cmd);
-  }, 1200);
+  }, createdNew ? 1600 : 1200);
   if (!focused) {
-    // 窗口聚焦偶尔被系统拦截，稍后再补一次（仍保持全屏要求）
     setTimeout(() => focusWindow(target.t.windowId, wantFull), 400);
   } else if (wantFull) {
-    // 切标签/页面刷新后窗口可能不再是最大化，再确认一次
     setTimeout(() => ensureMaximized(target.t.windowId), 1800);
   }
 }
