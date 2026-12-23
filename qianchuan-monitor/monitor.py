@@ -160,6 +160,7 @@ store = {
     'assistant': assistant_app.default_state(),   # 追投助手中心：计划监控 / 任务记录 / 素材搜索 / 追投队列 / 日志 / 设置
     'asst_pending': {},  # 已发出、等待扩展页面桥回传的指令（运行时）
     'asst_seq': 0,
+    'tab_layout': {},    # v1.16.0：各浏览器当前千川标签页顺序（扩展移动/增删标签时上报）
 }
 lock = threading.Lock()
 ui_queue = queue.Queue()
@@ -172,7 +173,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.15.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.16.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -188,7 +189,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.15.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.16.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO
@@ -540,9 +541,14 @@ def new_monitor(key, ts=0):
         'ext_ver_ts': 0,     # 最近一次收到该版本号上报的时间
         'flow_day': {'date': '', 'samples': {}},   # 当天全天流速样本：{date:'YYYY-MM-DD', samples:{任务: [[ts,cost],...]}}
         'last_flow_key': '', # 上一轮推荐重建的任务名单签名（变了才写日志，避免每轮重复刷）
-        'alias': '',         # v1.15.0：用户自定义的直播间名称（卡片标题 / 追投助手「目标账号」显示；留空 = 用自动识别的直播间名）
+        'alias': '',         # v1.15.0：用户自定义的直播间名称（可留空 = 用自动识别的直播间名）
         'bind_url': '',      # 「直播间设置」绑定的直播间网址（开始监控优先打开它；点「开始监控」时自动绑定本次启动网址）
-        'mon_urls': [],      # 「直播间设置」勾选的监控网页（页面 URL 键列表；空 = 不限制，刷新全部监控页）
+        'mon_urls': [],      # 旧版勾选监控网页（兼容保留；新版本以 bind_tabs 为准）
+        # v1.16.0：直播间按浏览器标签页识别 + 绑定标签页（调控页 / 素材页均可绑定；未绑定标签页保护，不刷新不采集不改动）
+        'bind_tabs': None,   # None=旧数据未迁移；[]=明确不绑定任何标签；[{tab_id,url,title,kind:'monitor'|'material'|'other'}]
+        'primary_tab_id': 0, # 该直播间的主调控页标签 id（识别与编号依据）
+        'tab_no': 0,         # 该标签在浏览器窗口里的顺序号（1 开始；移动标签页时扩展上报布局自动更新）
+        'tab_win': 0,        # 标签所在窗口 id
     }
 
 
@@ -560,19 +566,29 @@ def live_label(m):
     return _ident_name(m)
 
 
-def mon_display(m):
-    """卡片标题用的短名：优先用户自定义名称（alias），否则最多 2 个直播间，其余 +N。"""
-    alias = str(m.get('alias') or '').strip()
-    if alias:
-        return alias[:24]
+def mon_auto_name(m):
+    """自动识别名称（直播间名 / 户名），用于副标题显示。"""
     names = [str(lv.get('name') or '').strip() for lv in (m.get('lives') or [])]
     names = [n for n in names if n]
-    if not names:
-        return _ident_name(m) or '未识别直播间'
-    s = '、'.join(names[:2])
-    if len(names) > 2:
-        s += ' +%d' % (len(names) - 2)
-    return s
+    if names:
+        return '、'.join(names[:2])
+    return _ident_name(m) or str(m.get('name') or '').strip() or ''
+
+
+def mon_display(m):
+    """v1.16.0：直播间按浏览器标签页识别，标题显示数字编号（移动标签页编号自动变化）；
+    用户改名（alias）时显示「名称 #N」，始终保留数字编号。"""
+    alias = str(m.get('alias') or '').strip()
+    try:
+        tab_no = int(m.get('tab_no') or 0)
+    except (TypeError, ValueError):
+        tab_no = 0
+    if alias:
+        return ('%s #%d' % (alias[:20], tab_no)) if tab_no else alias[:24]
+    if tab_no:
+        return '直播间 #%d' % tab_no
+    auto = mon_auto_name(m)
+    return auto or '未识别直播间'
 
 
 def pick_single_live(lives):
@@ -713,6 +729,29 @@ def load_snapshot():
                             m['flow_day'] = {'date': '', 'samples': {}}
                     if item.get('alias'):
                         m['alias'] = str(item.get('alias'))[:40]
+                    _bt = item.get('bind_tabs')
+                    if isinstance(_bt, list):
+                        _btc = []
+                        for _b in _bt[:20]:
+                            if isinstance(_b, dict) and _b.get('tab_id') is not None:
+                                try:
+                                    _btc.append({'tab_id': int(_b.get('tab_id')), 'url': str(_b.get('url') or '')[:400],
+                                                 'title': str(_b.get('title') or '')[:80],
+                                                 'kind': ('monitor' if _b.get('kind') == 'monitor' else ('material' if _b.get('kind') == 'material' else 'other'))})
+                                except (TypeError, ValueError):
+                                    pass
+                        m['bind_tabs'] = _btc
+                    try:
+                        m['primary_tab_id'] = int(item.get('primary_tab_id') or 0)
+                    except (TypeError, ValueError):
+                        m['primary_tab_id'] = 0
+                    try:
+                        m['tab_no'] = int(item.get('tab_no') or 0)
+                        m['tab_win'] = int(item.get('tab_win') or 0)
+                    except (TypeError, ValueError):
+                        m['tab_no'] = 0; m['tab_win'] = 0
+                    if item.get('tab_layout') and isinstance(item.get('tab_layout'), dict):
+                        store['tab_layout'] = item.get('tab_layout')
                     if item.get('bind_url'):
                         m['bind_url'] = str(item.get('bind_url'))[:800]
                     _mu = item.get('mon_urls')
@@ -839,6 +878,10 @@ def save_snapshot():
                     'ext_ver': m.get('ext_ver') or '',
                     'ext_ver_ts': m.get('ext_ver_ts') or 0,
                     'alias': m.get('alias') or '',
+                    'bind_tabs': (list(m.get('bind_tabs')) if isinstance(m.get('bind_tabs'), list) else None),
+                    'primary_tab_id': int(m.get('primary_tab_id') or 0),
+                    'tab_no': int(m.get('tab_no') or 0),
+                    'tab_win': int(m.get('tab_win') or 0),
                     'bind_url': m.get('bind_url') or '',
                     'mon_urls': list(m.get('mon_urls') or []),
                     'added_ts': m.get('added_ts') or m.get('last_ts') or 0,
@@ -856,6 +899,7 @@ def save_snapshot():
             deleted = [dict(d) for d in (store.get('deleted') or [])][-100:]
             data = {'monitors': items, 'deleted': deleted, 'ts': time.time(),
                     'assistant': assistant_app.export_state(store.get('assistant')),
+                    'tab_layout': store.get('tab_layout') or {},
                     'config': {'warn_orange': store['warn_orange'],
                                'warn_red': store['warn_red'],
                                'dedup_min': store['dedup_min'],
@@ -2856,6 +2900,10 @@ def process_report(payload):
     # 同一个 Chrome 个人资料里可以新建多个标签分组 / 登录多个千川账号：扩展按「户ID + 标签分组」上报 acct
     # （a:<户ID>|g:<分组名>、a:<户ID>、g:<分组名>），每个直播间单独成一张监控卡；
     # 不同 Chrome 个人资料各有独立 browserId（键前缀 b:<browserId> 不同）→ 也各自一张卡；旧版扩展不带 acct → 仍按整浏览器一个监控
+    try:
+        primary_tab_id = int(payload.get('primaryTabId') or 0)
+    except (TypeError, ValueError):
+        primary_tab_id = 0
     acct = str(payload.get('acct') or '').strip()[:80]
     group_title = str(payload.get('groupTitle') or '').strip()[:24]
     aavid0 = str((account or {}).get('aavid') or '').strip()
@@ -2867,6 +2915,26 @@ def process_report(payload):
     else:
         key = 'a:' + (name0 or 'default')
 
+    # v1.16.0：先按浏览器标签页匹配已有直播间（移动标签到别的分组 / 账号键变了也不换卡片，识别以标签页为准）
+    if bid and primary_tab_id:
+        with lock:
+            for _k, _m in (store.get('monitors') or {}).items():
+                if not isinstance(_m, dict) or str(_m.get('browser_id') or '') != bid:
+                    continue
+                _ids = set()
+                try:
+                    if int(_m.get('primary_tab_id') or 0):
+                        _ids.add(int(_m.get('primary_tab_id')))
+                except (TypeError, ValueError):
+                    pass
+                for _bt in effective_bound_tabs(_m):
+                    try:
+                        _ids.add(int(_bt.get('tab_id') or 0))
+                    except (TypeError, ValueError):
+                        pass
+                if primary_tab_id in _ids:
+                    key = _k
+                    break
     # 「上一轮 ROI」：按任务（id / name）取该直播间上一轮上报的 ROI，供「ROI 比上一轮下降」规则比较
     with lock:
         _mp0 = store['monitors'].get(key) or {}
@@ -2902,6 +2970,11 @@ def process_report(payload):
         clean_lives = pick_single_live(clean_lives)
     pages_info = [{
         'tab_id': p.get('tabId'),
+        'tab_no': (int(p.get('index') or 0) + 1) if isinstance(p.get('index'), (int, float)) else 0,
+        'window_id': int(p.get('windowId') or -1) if isinstance(p.get('windowId'), (int, float)) else -1,
+        'kind': str(p.get('bindKind') or '') or ('monitor' if p.get('monitor') else ''),
+        'bound': bool(p.get('bound')),
+        'bind_mon': str(p.get('bindMon') or '')[:80],
         'title': str(p.get('title') or '')[:40],
         'url': str(p.get('url') or '')[:400],
         'monitor': bool(p.get('monitor')),
@@ -3125,6 +3198,44 @@ def process_report(payload):
         mon['tab_count'] = payload.get('tabCount') or len(pages)
         mon['page_errors'] = errors
         mon['pages'] = pages_info
+        # v1.16.0：标签页编号 / 主标签 / 绑定迁移
+        _idx_map = {}
+        for _pg in pages:
+            try:
+                if _pg.get('tabId') is not None:
+                    _idx_map[int(_pg.get('tabId'))] = int(_pg.get('index') or 0)
+            except (TypeError, ValueError):
+                pass
+        if primary_tab_id:
+            mon['primary_tab_id'] = primary_tab_id
+        if _idx_map:
+            _anchor = int(mon.get('primary_tab_id') or 0)
+            if _anchor and _anchor in _idx_map:
+                mon['tab_no'] = _idx_map[_anchor] + 1
+            else:
+                for _bt in effective_bound_tabs(mon):
+                    if _bt['kind'] == 'monitor' and int(_bt['tab_id']) in _idx_map:
+                        mon['primary_tab_id'] = int(_bt['tab_id'])
+                        mon['tab_no'] = _idx_map[int(_bt['tab_id'])] + 1
+                        break
+            for _pg in pages:
+                try:
+                    if int(_pg.get('tabId') or 0) == int(mon.get('primary_tab_id') or 0):
+                        mon['tab_win'] = int(_pg.get('windowId') or -1)
+                        break
+                except (TypeError, ValueError):
+                    pass
+        if mon.get('bind_tabs') is None:
+            _bt_new = []
+            for _pi in pages_info:
+                if _pi.get('monitor') and _pi.get('tab_id') is not None:
+                    try:
+                        _bt_new.append({'tab_id': int(_pi['tab_id']), 'url': _pi.get('url') or '',
+                                        'title': _pi.get('title') or '', 'kind': 'monitor'})
+                    except (TypeError, ValueError):
+                        pass
+            if _bt_new:
+                mon['bind_tabs'] = _bt_new
         # 每个账号单独统计：控成本计划 X 条 · 放量计划 Y 条（只数追投计划，按「追投方式」列分类；旧版扩展没有该列时为 None）
         has_pt = any(isinstance(p.get('plan_types'), dict) for p in pages_info)
         mon['plan_types'] = _plan_type_counts(pages_info, rows) if has_pt else None
@@ -3301,6 +3412,11 @@ def process_report(payload):
         except Exception as e:
             log('同步页面高亮失败：%s' % e)
 
+    # v1.16.0：监控页刷新并上报后 → 自动进行计划扫描（剔除已消失计划）
+    try:
+        assistant_app.on_monitor_report(sys.modules[__name__], key)
+    except Exception:
+        write_crash_log('on_monitor_report:\n' + traceback.format_exc())
     if paused:
         return
     if orange_log:
@@ -3528,6 +3644,9 @@ class Handler(BaseHTTPRequestHandler):
                         'ext_ver': m.get('ext_ver') or '',
                         'ext_ver_ts': m.get('ext_ver_ts') or 0,
                         'alias': m.get('alias') or '',
+                        'bind_tabs': (list(m.get('bind_tabs')) if isinstance(m.get('bind_tabs'), list) else None),
+                        'primary_tab_id': int(m.get('primary_tab_id') or 0),
+                        'tab_no': int(m.get('tab_no') or 0),
                         'bind_url': m.get('bind_url') or '',
                         'mon_urls': list(m.get('mon_urls') or []),
                         'saved': True,
@@ -3597,6 +3716,28 @@ class Handler(BaseHTTPRequestHandler):
             _body = json.dumps({'ok': True, 'accts': _accts}, ensure_ascii=False).encode('utf-8')
             self.send_response(200)
             self._cors()
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(_body)))
+            self.end_headers()
+            self.wfile.write(_body)
+        elif urlparse(self.path).path == '/tabcfg':
+            # v1.16.0：扩展每轮采集 / 助手执行前读取：该浏览器各标签页绑定到哪个直播间、类型（monitor=调控页 / material=素材页）
+            qs = parse_qs(urlparse(self.path).query or '')
+            _bid = str((qs.get('bid') or [''])[0]).strip()
+            _tabs = {}
+            with lock:
+                for _k, _m in (store.get('monitors') or {}).items():
+                    if not isinstance(_m, dict):
+                        continue
+                    if _bid and str(_m.get('browser_id') or '') != _bid:
+                        continue
+                    for _bt in effective_bound_tabs(_m):
+                        _tid = str(_bt.get('tab_id'))
+                        _tabs[_tid] = {'mon': _k, 'kind': _bt.get('kind') or 'monitor',
+                                       'url': _bt.get('url') or '', 'title': _bt.get('title') or ''}
+            _body = json.dumps({'ok': True, 'tabs': _tabs}, ensure_ascii=False).encode('utf-8')
+            self.send_response(200); self._cors()
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(_body)))
@@ -3794,6 +3935,21 @@ class Handler(BaseHTTPRequestHandler):
                 log('扩展打开千川标签失败：%s' % title)
             self.send_response(200)
             self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+        if self.path == '/tab_layout':
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(n).decode('utf-8') or '{}')
+            except Exception:
+                payload = {}
+            try:
+                apply_tab_layout(payload)
+            except Exception:
+                pass
+            self.send_response(200); self._cors()
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
             self.wfile.write(b'{"ok":true}')
@@ -4737,6 +4893,11 @@ class RoiRuleEditWindow(tk.Toplevel):
 
 
 HELP_TEXT = (
+    '【v1.16 追投助手（新版）与标签页绑定】\n'
+    '· 直播间按浏览器标签页识别：卡片标题显示数字编号「直播间 #N」（改名后「名称 #N」）；标签页移动 / 增删时扩展自动上报布局，编号跟着实时改变。\n'
+    '· 主页卡片「设置」→ 浏览器标签页绑定：按标签顺序列出全部千川标签页（#编号 + 标题 + 调控页 / 素材页 / 其他页），勾选即可绑定给本直播间（调控页、素材页都能绑定，一个标签页只属于一个直播间）；未绑定的标签页受保护：扩展不刷新、不采集、不改动。\n'
+    '· 追投助手入口改为主页直播间卡片点击（标题或「追投助手 →」）：单页简化界面 —— 一键扫描绑定的调控页（追投页）计划（含计划内详细素材）、同步计划页面、自动扫描（监控页刷新后自动扫描并剔除已消失计划）；计划列表右键可「重建该计划 / 重建并暂停原计划 / 暂停该计划」，勾选后可批量重建 / 批量暂停。重建在绑定的素材页用原计划素材与参数自动提交创建新计划；暂停在绑定的调控页点击计划行内暂停按钮并确认；重建失败不会暂停原计划。\n'
+    '\n'
     '【多直播间 / 个人资料 / 标签分组】\n'
     '· 按 Chrome 个人资料区分：多个 Chrome 个人资料（多开 Profile）各自登录一个直播间千川账号，\n'
     '  每个个人资料各装一次本扩展 —— 每个个人资料各自是独立直播间（各自的扩展身份不同，互不合并、互不混入）；\n'
@@ -5958,9 +6119,18 @@ def same_live_room(a, b):
 
 
 def live_page_tick_state(mon, page):
-    """该监控网页在当前卡片勾选设置下是否「已勾选」（= 允许扩展刷新 / 采集 / 改动）。
-    mon_urls 空 = 不限制；'#none' = 全部未勾选；条目为页面 URL 键，或 '<URL键>@t<标签号>'（同网址多开时只勾这一个标签）。"""
+    """该网页是否允许扩展刷新 / 采集 / 改动。
+    v1.16.0：以 bind_tabs 绑定为准（只有绑定的标签页允许；未绑定保护）；旧数据 bind_tabs=None 走旧 mon_urls 逻辑。"""
     try:
+        bt = (mon or {}).get('bind_tabs')
+        if isinstance(bt, list):
+            tid = (page or {}).get('tab_id')
+            if tid is None:
+                return False
+            for x in bt:
+                if isinstance(x, dict) and x.get('tab_id') is not None and int(x.get('tab_id')) == int(tid) and x.get('kind', 'monitor') == 'monitor':
+                    return True
+            return False
         mus = [str(x) for x in ((mon or {}).get('mon_urls') or [])]
         if not mus:
             return True
@@ -5986,14 +6156,157 @@ def live_page_tick_state(mon, page):
         return True
 
 
+def tab_kind_of(page):
+    """区分绑定标签页类型：调控页 / 素材页 / 其他。"""
+    p = page if isinstance(page, dict) else {}
+    if p.get('monitor') or p.get('cand'):
+        return 'monitor'
+    t = (str(p.get('title') or '') + ' ' + str(p.get('url') or '')).lower()
+    if ('素材' in t and '素材id' not in t) or 'material' in t or 'creative' in t or '/tools/' in t and 'material' in t:
+        return 'material'
+    return 'other'
+
+
+def tab_kind_label(k):
+    return {'monitor': '调控页', 'material': '素材页'}.get(str(k or ''), '其他页')
+
+
+def effective_bound_tabs(mon):
+    """该直播间当前生效的绑定标签页列表；旧数据 bind_tabs=None 时按旧勾选设置 / 监控页迁移推导。"""
+    if not isinstance(mon, dict):
+        return []
+    bt = mon.get('bind_tabs')
+    if isinstance(bt, list):
+        out = []
+        for x in bt:
+            if isinstance(x, dict) and x.get('tab_id') is not None:
+                try:
+                    out.append({'tab_id': int(x.get('tab_id')), 'url': str(x.get('url') or ''),
+                                'title': str(x.get('title') or ''),
+                                'kind': ('monitor' if x.get('kind') == 'monitor' else ('material' if x.get('kind') == 'material' else 'other'))})
+                except (TypeError, ValueError):
+                    pass
+        return out
+    # 旧数据（v1.15 及以前）：按旧 mon_urls 勾选 + 监控页推导一次（之后 process_report 会写回 bind_tabs 固化）
+    out = []
+    seen = set()
+    for p in (mon.get('pages') or []):
+        if not isinstance(p, dict) or not p.get('monitor'):
+            continue
+        try:
+            if not live_page_tick_state(mon, p):
+                continue
+        except Exception:
+            pass
+        tid = p.get('tab_id')
+        if tid is None:
+            continue
+        try:
+            tid = int(tid)
+        except (TypeError, ValueError):
+            continue
+        if tid in seen:
+            continue
+        seen.add(tid)
+        out.append({'tab_id': tid, 'url': str(p.get('url') or ''), 'title': str(p.get('title') or '')[:80], 'kind': 'monitor'})
+    if not out:
+        for ent in (mon.get('mon_urls') or []):
+            i = str(ent).find('@t')
+            if i < 0:
+                continue
+            try:
+                tid = int(str(ent)[i + 2:])
+            except (TypeError, ValueError):
+                continue
+            if tid not in seen:
+                seen.add(tid)
+                out.append({'tab_id': tid, 'url': '', 'title': '', 'kind': 'monitor'})
+    return out
+
+
+def classify_layout_tabs(bid, tabs):
+    """给 /tab_layout 上报的浏览器标签页补上类型与控制信息（按已有监控页信息 / 绑定关系）。"""
+    out = []
+    with lock:
+        page_hint = {}
+        for mm in store['monitors'].values():
+            if str(mm.get('browser_id') or '') != str(bid or ''):
+                continue
+            for p in (mm.get('pages') or []):
+                if isinstance(p, dict) and p.get('tab_id') is not None:
+                    page_hint[int(p.get('tab_id'))] = p
+        bound_map = {}
+        for mk, mm in store['monitors'].items():
+            if str(mm.get('browser_id') or '') != str(bid or ''):
+                continue
+            for bt in effective_bound_tabs(mm):
+                bound_map[int(bt['tab_id'])] = (mk, mm.get('acct') or '', bt.get('kind') or 'monitor')
+    for t in tabs:
+        try:
+            tid = int(t.get('id'))
+        except (TypeError, ValueError):
+            continue
+        hint = page_hint.get(tid) or {}
+        kind = bound_map.get(tid, (None, None, None))[2] if tid in bound_map else None
+        if kind is None:
+            kind = tab_kind_of(hint) if hint else ('material' if ('素材' in (str(t.get('title') or '') + str(t.get('url') or '')) or 'material' in str(t.get('url') or '').lower()) else 'other')
+        bm = bound_map.get(tid)
+        out.append({'id': tid, 'window_id': int(t.get('windowId') or -1), 'index': int(t.get('index') or 0),
+                    'tab_no': int(t.get('index') or 0) + 1,
+                    'title': str(t.get('title') or '')[:80], 'url': str(t.get('url') or '')[:400],
+                    'active': bool(t.get('active')), 'kind': kind,
+                    'bound_mon': bm[0] if bm else '', 'bound_label': mon_display(store['monitors'].get(bm[0])) if bm and store['monitors'].get(bm[0]) else ''})
+    out.sort(key=lambda x: (x['window_id'], x['index']))
+    return out
+
+
+def apply_tab_layout(payload):
+    """扩展上报浏览器标签页顺序（移动/增删标签页触发）：更新布局缓存与各直播间显示编号。"""
+    bid = str(payload.get('browserId') or '').strip()
+    tabs = payload.get('tabs') if isinstance(payload.get('tabs'), list) else []
+    if not bid:
+        return
+    info = classify_layout_tabs(bid, tabs)
+    store['tab_layout'][bid] = {'ts': time.time(), 'tabs': info}
+    idx = {t['id']: t for t in info}
+    with lock:
+        for k, mon in store['monitors'].items():
+            if str(mon.get('browser_id') or '') != bid:
+                continue
+            pick = None
+            pid = int(mon.get('primary_tab_id') or 0)
+            if pid and pid in idx:
+                pick = idx[pid]
+            else:
+                for bt in effective_bound_tabs(mon):
+                    if bt['kind'] == 'monitor' and int(bt['tab_id']) in idx:
+                        pick = idx[int(bt['tab_id'])]
+                        mon['primary_tab_id'] = pick['id']
+                        break
+                if pick is None:
+                    for bt in effective_bound_tabs(mon):
+                        if int(bt['tab_id']) in idx:
+                            pick = idx[int(bt['tab_id'])]
+                            break
+            if pick is not None:
+                mon['tab_no'] = int(pick['tab_no'])
+                mon['tab_win'] = int(pick['window_id'])
+    try:
+        save_snapshot()
+    except Exception:
+        pass
+
+
 def collect_live_room_pages(key):
-    """汇总同一「直播间」在同一个 / 不同浏览器里打开的所有调控网页（标记来源浏览器、是否监控页、是否已勾选），供直播间设置列出 + 点击跳转。"""
+    """v1.16.0：列出该直播间所在浏览器的全部千川标签页（按浏览器标签顺序编号），
+    调控页 / 素材页都可绑定；标记是否已绑定到本直播间 / 其他直播间 / 未绑定（受保护）。"""
     out = []
     with lock:
         base = store['monitors'].get(key)
         if not base:
             return out
-        seen = set()
+        bids = []
+        profiles = {}
         for mk, mm in list(store['monitors'].items()):
             try:
                 if mk != key and not same_live_room(base, mm):
@@ -6001,30 +6314,86 @@ def collect_live_room_pages(key):
             except Exception:
                 continue
             bid = str(mm.get('browser_id') or '')
+            if not bid:
+                continue
+            if bid not in bids:
+                bids.append(bid)
             prof = str(mm.get('profile_name') or '') or ('浏览器 ' + (bid[-6:] if bid else '当前'))
-            label = mon_display(mm)
-            for p in (mm.get('pages') or []):
-                if not isinstance(p, dict):
-                    continue
-                u = str(p.get('url') or '')
-                if not u.startswith('http') or not (p.get('monitor') or p.get('cand')):
-                    continue
-                tid = p.get('tab_id')
-                dk = (mk, tid if tid is not None else ('u', page_url_key(u)))
-                if dk in seen:
-                    continue
-                seen.add(dk)
-                out.append({
-                    'url': u, 'title': str(p.get('title') or ''),
-                    'tab_id': tid, 'mon_key': mk,
-                    'monitor': bool(p.get('monitor')),
-                    'ticked': live_page_tick_state(mm, p),
-                    'browser_id': bid, 'profile': prof, 'label': label,
-                    'same_card': mk == key,
-                    'online': mon_is_online(mm),
-                })
-        out.sort(key=lambda x: (0 if x['same_card'] else 1, x['browser_id'],
-                                x['profile'], x['title'][:30], x['url']))
+            profiles[bid] = {'profile': prof, 'online': mon_is_online(mm), 'label': mon_display(mm),
+                             'mon_key': mk, 'mon': mm}
+        global_bound = {}
+        for mk, mm in store['monitors'].items():
+            if str(mm.get('browser_id') or '') not in bids:
+                continue
+            for bt in effective_bound_tabs(mm):
+                global_bound[int(bt['tab_id'])] = (mk, mm, bt)
+        for bid in bids:
+            pfb = profiles.get(bid) or {}
+            lay = (store.get('tab_layout') or {}).get(bid) or {}
+            tabs = lay.get('tabs') if isinstance(lay.get('tabs'), list) else []
+            if tabs:
+                for t in tabs:
+                    tid = int(t.get('id') or 0)
+                    bm = global_bound.get(tid)
+                    bmk = bm[0] if bm else ''
+                    blabel = mon_display(bm[1]) if bm and bm[1] else ''
+                    kind = (bm[2].get('kind') if bm else None) or t.get('kind') or 'other'
+                    out.append({'url': t.get('url') or '', 'title': t.get('title') or '', 'tab_id': tid,
+                                'tab_no': int(t.get('tab_no') or (int(t.get('index') or 0) + 1)),
+                                'window_id': int(t.get('window_id') or -1), 'kind': kind,
+                                'monitor': kind == 'monitor', 'cand': kind == 'monitor',
+                                'bound_mon': bmk, 'bound_label': blabel,
+                                'ticked': bmk == key, 'bound_here': bmk == key,
+                                'bound_other': bool(bmk and bmk != key),
+                                'mon_key': bmk or key, 'same_card': (bmk == key) if bmk else False,
+                                'browser_id': bid, 'profile': pfb.get('profile') or ('浏览器 ' + bid[-6:]),
+                                'label': blabel or pfb.get('label') or '', 'online': bool(pfb.get('online'))})
+            else:
+                # 尚未收到标签布局：退回已上报的页面（旧数据）
+                for mk, mm in store['monitors'].items():
+                    if str(mm.get('browser_id') or '') != bid:
+                        continue
+                    for p in (mm.get('pages') or []):
+                        if not isinstance(p, dict) or not str(p.get('url') or '').startswith('http'):
+                            continue
+                        tid = p.get('tab_id')
+                        if tid is None:
+                            continue
+                        try:
+                            tid = int(tid)
+                        except (TypeError, ValueError):
+                            continue
+                        bm = global_bound.get(tid)
+                        bmk = bm[0] if bm else ''
+                        blabel = mon_display(bm[1]) if bm and bm[1] else ''
+                        kind = (bm[2].get('kind') if bm else None) or tab_kind_of(p)
+                        tn = int(p.get('tab_no') or 0)
+                        if not tn:
+                            try:
+                                l2 = (store.get('tab_layout') or {}).get(bid) or {}
+                                for tt in (l2.get('tabs') or []):
+                                    if int(tt.get('id') or 0) == tid:
+                                        tn = int(tt.get('tab_no') or 0)
+                            except Exception:
+                                pass
+                        out.append({'url': p.get('url') or '', 'title': p.get('title') or '', 'tab_id': tid,
+                                    'tab_no': tn, 'window_id': -1, 'kind': kind,
+                                    'monitor': kind == 'monitor', 'cand': kind == 'monitor' or bool(p.get('cand')),
+                                    'bound_mon': bmk, 'bound_label': blabel,
+                                    'ticked': bmk == key, 'bound_here': bmk == key,
+                                    'bound_other': bool(bmk and bmk != key),
+                                    'mon_key': bmk or key, 'same_card': (bmk == key) if bmk else (mk == key),
+                                    'browser_id': bid, 'profile': pfb.get('profile') or ('浏览器 ' + bid[-6:]),
+                                    'label': blabel or pfb.get('label') or '', 'online': bool(pfb.get('online'))})
+        # 去重并按浏览器 / 窗口 / 标签顺序排序（标签编号用 tab_no）
+        seen = {}
+        for x in out:
+            k = (x.get('browser_id'), x.get('tab_id'))
+            if k not in seen:
+                seen[k] = x
+        out = list(seen.values())
+        out.sort(key=lambda x: (bids.index(x.get('browser_id')) if x.get('browser_id') in bids else 99,
+                                x.get('window_id', -1), x.get('tab_no') or 999, str(x.get('title') or '')[:30]))
     return out
 
 
@@ -6068,8 +6437,8 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         d = self.data
         tk.Label(wrap, text='直播间设置 · %s' % (d.get('live') or d.get('name') or '未命名'),
                  font=(F_UI, 13, 'bold'), fg=TEXT, bg=BG).pack(anchor='w')
-        tk.Label(wrap, text='绑定直播间网址：保存后自动让该直播间的浏览器跳转到这个网址（已有同网址标签就切过去，没有就新开）；'
-                            '点「开始监控」时也优先打开它，并把当次启动的网址自动绑定到这里（也可手动修改 / 清空）。',
+        tk.Label(wrap, text='绑定标签页：勾选要绑定到该直播间的浏览器标签页（调控页、素材页都能绑定；按浏览器标签顺序显示编号 #，移动标签页编号自动更新）。'
+                            '只有已绑定的标签页会被扩展刷新 / 采集 / 改动；其他未绑定标签页受保护，不刷新、不采集、不改动。',
                  font=(F_UI, 9), fg=MUTED, bg=BG, justify='left', wraplength=760).pack(anchor='w', pady=(3, 8))
         b1 = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
         b1.pack(fill='x', pady=(0, 12))
@@ -6096,11 +6465,10 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         tk.Label(i1, text='留空 = 不绑定（按原来的方式：上次监控页 / 按户ID 进入投放管理）。只接受 http(s) 网址。',
                  font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(anchor='w', pady=(6, 0))
 
-        tk.Label(wrap, text='同一直播间的监控网页（同一个或不同浏览器打开的调控页都会列在这里）', font=(F_UI, 11, 'bold'),
+        tk.Label(wrap, text='浏览器标签页（按标签顺序编号 · 调控页 / 素材页都可绑定）', font=(F_UI, 11, 'bold'),
                  fg=TEXT, bg=BG).pack(anchor='w', pady=(2, 2))
-        tk.Label(wrap, text='每个网页都标明来源浏览器、标签号与是否已勾选；点「跳转」或点网页标题 = 切到那个浏览器里的那张网页并置前（不刷新、不改动）。'
-                            '插件只刷新、采集、改动已勾选的网页；取消勾选后该网页不再被 F5 刷新、不自动切「今天 / 调控中」、不圈选、不采集。'
-                            '全部勾选 = 不限制（刷新该账号全部监控页）。',
+        tk.Label(wrap, text='勾选 = 把这个标签页绑定给本直播间（一个标签页只能绑定一个直播间，已绑定到别的直播间的需先在那边取消）；'
+                            '未勾选的标签页受保护：扩展不会 F5 刷新、不会切日期 / 筛选、不会圈选、不会采集或改动。点「跳转」= 切到该标签页并置前（不刷新）。',
                  font=(F_UI, 8), fg=MUTED, bg=BG, justify='left', wraplength=760).pack(anchor='w', pady=(0, 6))
         b2 = tk.Frame(wrap, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
         b2.pack(fill='both', expand=True)
@@ -6178,81 +6546,91 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         pages = [p for p in (self.data.get('pages') or [])
                  if isinstance(p, dict) and str(p.get('url') or '').startswith('http')]
         if not pages:
-            tk.Label(self.list_box, text='当前没有检测到已打开的监控调控页（在同一个或不同浏览器打开千川「投放管理 → 调控」页面后，这里会自动列出）。',
+            tk.Label(self.list_box,
+                     text='当前没有检测到这个直播间的浏览器标签页（先在对应浏览器打开千川调控页 / 素材页，或确认扩展在线后重试）。',
                      font=(F_UI, 9), fg=DIM, bg=SURFACE, justify='left', wraplength=720).pack(anchor='w')
             return
-        # 按来源卡片（浏览器）分组：同一个或不同浏览器打开的同一直播间网页 = 一组一组全部列出并标记
         groups = []
         gmap = {}
         for p in pages:
-            mk = str(p.get('mon_key') or self.key)
-            if mk not in gmap:
-                gmap[mk] = []
-                groups.append((mk, gmap[mk]))
-            gmap[mk].append(p)
-        for gi, (mk, rows) in enumerate(groups):
+            bid = str(p.get('browser_id') or '')
+            if bid not in gmap:
+                gmap[bid] = []
+                groups.append((bid, gmap[bid]))
+            gmap[bid].append(p)
+        for gi, (bid, rows) in enumerate(groups):
             p0 = rows[0]
             if gi > 0:
                 tk.Frame(self.list_box, bg=LINE, height=1).pack(fill='x', pady=(8, 4))
-            same = bool(p0.get('same_card', mk == self.key))
-            prof = str(p0.get('profile') or p0.get('browser_id') or '当前浏览器')
-            lab = str(p0.get('label') or '')
-            if same:
-                head = '【本卡片 · %s】%s共 %d 个监控网页' % (
-                    prof, ('直播间：%s · ' % lab) if lab else '', len(rows))
-            else:
-                head = '【同一直播间的其他浏览器 · %s】%s共 %d 个监控网页%s' % (
-                    prof, ('直播间：%s · ' % lab) if lab else '', len(rows),
-                    '' if p0.get('online') else '（当前不在线）')
-            tk.Label(self.list_box, text=head, font=(F_UI, 9, 'bold'),
-                     fg=('#2B4C7E' if same else '#7A4B00'), bg=('#EDF4FF' if same else '#FFF4E0'),
+            prof = str(p0.get('profile') or bid or '当前浏览器')
+            head = '【浏览器 · %s】%s共 %d 个千川标签页（编号按浏览器标签顺序，移动标签会跟着变）' % (
+                prof, '' if p0.get('online') else '当前不在线 · ', len(rows))
+            tk.Label(self.list_box, text=head, font=(F_UI, 9, 'bold'), fg=BRAND_D, bg=BRAND_SOFT,
                      anchor='w', padx=6, pady=3).pack(fill='x', pady=(2, 3))
             for p in rows:
                 self._page_row(p)
 
     def _page_row(self, p):
         u = str(p.get('url') or '')
-        var = tk.BooleanVar(value=bool(p.get('ticked', True)))
+        bound_here = bool(p.get('bound_here'))
+        bound_other = bool(p.get('bound_other'))
+        var = tk.BooleanVar(value=bound_here)
         row = tk.Frame(self.list_box, bg=SURFACE)
         row.pack(fill='x', pady=3)
-        tk.Checkbutton(row, text='', variable=var, bg=SURFACE, activebackground=SURFACE,
-                       selectcolor=SURFACE, highlightthickness=0, bd=0).pack(side='left', anchor='n')
-        jb = _mini_btn(row, '跳转', lambda _p=p: self.jump_page(_p))
-        jb.pack(side='right', anchor='n', padx=(6, 4))
+        cb = tk.Checkbutton(row, text='', variable=var, bg=SURFACE, activebackground=SURFACE,
+                            selectcolor=SURFACE, highlightthickness=0, bd=0)
+        if bound_other:
+            cb.configure(state='disabled')
+        cb.pack(side='left', anchor='n')
+        if p.get('online') and p.get('tab_id') is not None:
+            _mini_btn(row, '跳转', lambda _p=p: self.jump_page(_p)).pack(side='right', anchor='n', padx=(6, 4))
         txt = tk.Frame(row, bg=SURFACE)
         txt.pack(side='left', fill='x', expand=True)
-        mon = bool(p.get('monitor'))
-        kind = '已标记为调控监控页' if mon else '候选调控页（只读探测到）'
+        tn = p.get('tab_no') or 0
+        kind = tab_kind_label(p.get('kind'))
         l1 = tk.Frame(txt, bg=SURFACE)
         l1.pack(fill='x')
         title = str(p.get('title') or '千川页面')[:30]
-        t_lab = tk.Label(l1, text=title, font=(F_UI, 10, 'bold'), fg=TEXT, bg=SURFACE, anchor='w', cursor='hand2')
+        t_lab = tk.Label(l1, text=('#%d  ' % tn if tn else '#?  ') + title, font=(F_UI, 10, 'bold'),
+                         fg=TEXT, bg=SURFACE, anchor='w', cursor='hand2')
         t_lab.pack(side='left')
-        tk.Label(l1, text=' %s ' % kind, font=(F_UI, 8), fg=('#1F7A4D' if mon else DIM),
-                 bg=('#E8F7EF' if mon else SURFACE2), padx=3).pack(side='left', padx=(6, 0))
+        tk.Label(l1, text=' %s ' % kind, font=(F_UI, 8, 'bold'),
+                 fg=(BRAND_D if p.get('kind') == 'monitor' else ('#7A5B00' if p.get('kind') == 'material' else MUTED)),
+                 bg=(BRAND_SOFT if p.get('kind') == 'monitor' else ('#FFF6E0' if p.get('kind') == 'material' else SURFACE2)),
+                 padx=4).pack(side='left', padx=(6, 0))
+        if bound_here:
+            btxt, bfg, bbg = '✔ 已绑定本直播间', '#1F7A4D', '#E4F6EE'
+        elif bound_other:
+            btxt, bfg, bbg = '🔒 已绑定：%s' % (p.get('bound_label') or '其他直播间'), '#7A5B00', '#FFF6E0'
+        else:
+            btxt, bfg, bbg = '🛡 未绑定 · 受保护', DIM, SURFACE2
+        tk.Label(l1, text=' %s ' % btxt, font=(F_UI, 8, 'bold'), fg=bfg, bg=bbg, padx=4).pack(side='left', padx=(6, 0))
         if p.get('tab_id') is not None:
-            tk.Label(l1, text='  标签 #%s' % p.get('tab_id'), font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(side='left')
-        u_lab = tk.Label(txt, text=u[:180], font=(F_UI, 8), fg=MUTED, bg=SURFACE, anchor='w',
+            tk.Label(l1, text='  标签ID %s' % p.get('tab_id'), font=(F_UI, 8), fg=DIM, bg=SURFACE).pack(side='left', padx=(6, 0))
+        u_lab = tk.Label(txt, text=u[:190], font=(F_UI, 8), fg=MUTED, bg=SURFACE, anchor='w',
                          justify='left', wraplength=520, cursor='hand2')
         u_lab.pack(anchor='w')
         st = tk.Label(txt, text='', font=(F_UI, 8), bg=SURFACE, anchor='w')
         st.pack(anchor='w')
 
-        def _upd(_lab=st, _var=var):
+        def _upd(_lab=st, _var=var, _bother=bound_other, _bl=(p.get('bound_label') or '')):
             try:
-                if _var.get():
-                    _lab.configure(text='✔ 已勾选：扩展会刷新 / 采集 / 改动这个网页', fg='#1F7A4D')
+                if _bother:
+                    _lab.configure(text='🔒 已绑定到「%s」：本直播间不会刷新 / 采集 / 改动它（先在对方直播间设置里取消绑定）' % _bl, fg='#A8661B')
+                elif _var.get():
+                    _lab.configure(text='✔ 已绑定本直播间：扩展会刷新 / 采集 / 改动这个标签页', fg='#1F7A4D')
                 else:
-                    _lab.configure(text='✘ 未勾选：扩展不会刷新 / 采集 / 改动这个网页', fg='#B45309')
+                    _lab.configure(text='🛡 未绑定：受保护，扩展不会刷新 / 采集 / 改动这个标签页', fg='#5D7F76')
             except Exception:
                 pass
         _upd()
         var.trace_add('write', lambda *a, f=_upd: f())
         self._tick_labels.append((var, st))
         for wdg in (t_lab, u_lab):
-            wdg.bind('<Button-1>', lambda e, _p=p: self.jump_page(_p))
-        self._rows.append({'url': u, 'tab_id': p.get('tab_id'), 'mon_key': str(p.get('mon_key') or self.key),
-                           'var': var, 'page': p})
+            wdg.bind('<Button-1>', lambda e, _p=p: self.jump_page(_p) if (_p.get('online') and _p.get('tab_id') is not None) else None)
+        self._rows.append({'url': u, 'tab_id': p.get('tab_id'), 'title': str(p.get('title') or ''),
+                           'kind': p.get('kind') or 'other', 'mon_key': str(p.get('bound_mon') or self.key),
+                           'var': var, 'page': p, 'bound_other': bound_other})
 
     def jump_page(self, p):
         prof = str(p.get('profile') or p.get('browser_id') or '浏览器')
@@ -6272,64 +6650,57 @@ class LiveRoomSettingsWindow(tk.Toplevel):
         if b and not (b.lower().startswith('http://') or b.lower().startswith('https://')):
             self._set_status('⚠ 直播间网址需以 http:// 或 https:// 开头（留空 = 不绑定）', warn=True)
             return
-        groups = {}
-        for r in self._rows:
-            groups.setdefault(r['mon_key'], []).append(r)
-        updates = {}
-        for mk, rows in groups.items():
-            ticks = [r for r in rows if r['var'].get()]
-            if len(ticks) == len(rows):
-                updates[mk] = []            # 全部勾选 = 不限制（刷新该账号全部监控页）
-            elif not ticks:
-                updates[mk] = ['#none']     # 全部取消 = 一个都不刷新 / 采集 / 改动
-            else:
-                by_key = {}
-                for r in rows:
-                    by_key.setdefault(page_url_key(r['url']), []).append(r)
-                keys = []
-                for ku, rs in by_key.items():
-                    ton = [r for r in rs if r['var'].get()]
-                    toff = [r for r in rs if not r['var'].get()]
-                    if not ton:
-                        continue
-                    if not toff:
-                        keys.append(ku)     # 该网址的所有标签都勾选 → 整条网址生效
-                    else:
-                        for r in ton:       # 同网址多开、只勾了其中几张 → 精确到标签号
-                            if r.get('tab_id') is not None:
-                                keys.append('%s@t%s' % (ku, r['tab_id']))
-                            else:
-                                keys.append(ku)
-                updates[mk] = keys
+        checked = [r for r in self._rows if r['var'].get() and r.get('tab_id') is not None and not r.get('bound_other')]
+        bts = []
+        for r in checked:
+            try:
+                tid = int(r['tab_id'])
+            except (TypeError, ValueError):
+                continue
+            bts.append({'tab_id': tid, 'url': str(r.get('url') or '')[:400],
+                        'title': str(r.get('title') or '')[:80],
+                        'kind': (r.get('kind') if r.get('kind') in ('monitor', 'material') else 'other')})
+        checked_ids = set(x['tab_id'] for x in bts)
         with lock:
             mon = store['monitors'].get(self.key)
             if not mon:
-                self.destroy()
-                return
+                self.destroy(); return
             mon['bind_url'] = b
-            for mk, mus in updates.items():
-                mm = store['monitors'].get(mk)
-                if mm is not None:
-                    mm['mon_urls'] = mus
-            saved_urls = {mk: list((store['monitors'].get(mk) or {}).get('mon_urls') or []) for mk in updates}
+            mon['bind_tabs'] = bts
+            mon['mon_urls'] = [('%s@t%s' % (page_url_key(x['url']), x['tab_id'])) if x.get('url') else ('@t%d' % x['tab_id']) for x in bts]
+            prim = next((x for x in bts if x['kind'] == 'monitor'), (bts[0] if bts else None))
+            mon['primary_tab_id'] = int(prim['tab_id']) if prim else 0
+            bid = str(mon.get('browser_id') or '')
+            lay = ((store.get('tab_layout') or {}).get(bid) or {}).get('tabs') or []
+            idx = {int(t.get('id') or 0): int(t.get('tab_no') or (int(t.get('index') or 0) + 1)) for t in lay}
+            if prim and int(prim['tab_id']) in idx:
+                mon['tab_no'] = idx[int(prim['tab_id'])]
+            # 一个标签页只能绑定一个直播间：从同浏览器其他直播间里移除刚绑定的标签
+            removed_other = 0
+            for mk, mm in store['monitors'].items():
+                if mk == self.key:
+                    continue
+                if bid and str(mm.get('browser_id') or '') != bid:
+                    continue
+                ebt = effective_bound_tabs(mm)
+                nb = [x for x in ebt if int(x['tab_id']) not in checked_ids]
+                if len(nb) != len(ebt):
+                    removed_other += (len(ebt) - len(nb))
+                    mm['bind_tabs'] = nb
+                    mm['mon_urls'] = [('%s@t%s' % (page_url_key(x['url']), x['tab_id'])) if x.get('url') else ('@t%d' % x['tab_id']) for x in nb] or ['#none']
+                    if int(mm.get('primary_tab_id') or 0) in checked_ids:
+                        np = next((x for x in nb if x['kind'] == 'monitor'), (nb[0] if nb else None))
+                        mm['primary_tab_id'] = int(np['tab_id']) if np else 0
+                        if np and int(np['tab_id']) in idx:
+                            mm['tab_no'] = idx[int(np['tab_id'])]
         try:
             save_snapshot()
         except Exception:
             pass
-        total = len(self._rows)
-        ntick = sum(1 for r in self._rows if r['var'].get())
         live = self.data.get('live') or self.data.get('name') or self.key
-        parts = []
-        for mk, mus in saved_urls.items():
-            tag = mk if mk == self.key else ('其他浏览器 ' + mk)
-            if mus == ['#none']:
-                parts.append('%s：全部不刷新不采集' % tag)
-            elif not mus:
-                parts.append('%s：不限（刷新全部监控页）' % tag)
-            else:
-                parts.append('%s：%d 条勾选' % (tag, len(mus)))
-        log('直播间设置已保存：%s · 绑定网址=%s · 监控网页 %d 个（勾选 %d 个）：%s'
-            % (live, b[:70] or '（未绑定）', total, ntick, '；'.join(parts) or '无'))
+        bound_txt = '、'.join('#%s %s' % (r['page'].get('tab_no') or '?', tab_kind_label(r.get('kind'))) for r in checked) or '无'
+        log('直播间设置已保存：%s · 绑定标签页 %d 个（%s）%s · 绑定网址=%s'
+            % (live, len(bts), bound_txt, (' · 从其他直播间解绑 %d 个' % removed_other) if removed_other else '', b[:70] or '（未绑定）'))
         cmd = None
         if b and self.jump_var.get():
             try:
@@ -6344,31 +6715,28 @@ class LiveRoomSettingsWindow(tk.Toplevel):
             self.app.refresh()
         except Exception:
             pass
-        # 明确确认：保存了什么网址 / 是否已发出跳转 / 网页勾选结果
         lines = ['「%s」的直播间设置已保存。' % live]
+        if bts:
+            lines.append('• 已绑定 %d 个标签页：%s（只有这些标签页会被扩展刷新 / 采集 / 改动）' % (len(bts), bound_txt))
+        else:
+            lines.append('• 未绑定任何标签页：该直播间所有网页都受保护，扩展不会刷新 / 采集 / 改动。')
+        lines.append('• 其他未绑定标签页受保护：不刷新、不采集、不改动。')
+        if removed_other:
+            lines.append('• 已从其他直播间解除 %d 个相同标签页的绑定（一个标签页只属于一个直播间）。' % removed_other)
         if b:
             lines.append('• 直播间网址已绑定：%s' % b[:140])
             if cmd:
-                lines.append('  已发送跳转指令 #%d：该直播间的浏览器会自动打开 / 切到这个网址并置前（同网址标签已存在就直接切过去，没有就新开）。' % cmd['seq'])
+                lines.append('  已发送跳转指令 #%d：该直播间的浏览器会自动打开 / 切到这个网址并置前。' % cmd['seq'])
             else:
                 lines.append('  未发送跳转（已取消勾选「保存后跳转」）。')
         else:
             lines.append('• 直播间网址：未绑定（留空）。')
-        if total:
-            if ntick == total:
-                lines.append('• 监控网页 %d 个：全部勾选 = 不限制，扩展会刷新 / 采集 / 改动全部监控页。' % total)
-            elif ntick == 0:
-                lines.append('• 监控网页 %d 个：全部未勾选 —— 扩展不会刷新、切日期筛选、圈选或采集这些网页。' % total)
-            else:
-                lines.append('• 监控网页 %d 个：已勾选 %d 个（扩展刷新 / 采集 / 改动），未勾选 %d 个（扩展不做任何改动）。'
-                             % (total, ntick, total - ntick))
-        else:
-            lines.append('• 当前没有检测到该直播间的监控网页（打开千川调控页后会自动列出）。')
         try:
             messagebox.showinfo('已保存直播间设置', '\n'.join(lines), parent=self)
         except Exception:
             pass
         self.destroy()
+
 
 class AssistantWindow(tk.Toplevel):
     """追投助手（已集成进本软件扩展的「千川追投批量助手」）：选择直播间所在浏览器，
@@ -6600,7 +6968,7 @@ class App(tk.Tk):
                  fg=TEXT, bg=BG).pack(anchor='w')
         tk.Label(titles, text='清爽看板 · 多直播间实时预警', font=(F_UI, 9), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 0))
 
-        self.pill = Card(head, radius=18, fill=SURFACE2, pad=12, height=38, width=340)
+        self.pill = Card(head, radius=18, fill=SURFACE2, pad=12, height=38, width=430)
         self.pill.pack(side='right')
         pb = self.pill.body
         # 右上角连接状态：在线（绿点 ●）与掉线（红点 ●）分开显示，颜色 + 文案都区分
@@ -6632,9 +7000,6 @@ class App(tk.Tk):
         # 一键识别：扫描本机装了本扩展的浏览器个人资料，并请它们扫描当前打开的千川网页来区分直播间
         self.scan_btn = Btn(acc_head, '🔍 一键识别', self.scan_browsers_identify, width=8)
         self.scan_btn.pack(side='right', padx=(0, 8))
-        # 追投助手：已集成同事的「千川追投批量助手」（按直播间所在浏览器打开完整工作台 / 页面追投面板）
-        self.asst_btn = Btn(acc_head, '🛠 追投助手', self.open_assistant_dialog, width=9)
-        self.asst_btn.pack(side='right', padx=(0, 8))
         self._ext_update = None      # 正在进行的自动更新任务状态（见 auto_update_extensions）
         self._ext_gen = 0            # 自动更新轮次编号：旧轮次的回调自动作废
         self._ext_update_at = 0
@@ -7284,10 +7649,16 @@ class App(tk.Tk):
             % (name or (url[:60] if url else '监控网页'), (browser_id or '')[-6:] or '-', tid, cmd['seq']))
         return cmd
 
-    def open_assistant_dialog(self):
-        """顶部「🛠 追投助手」：打开软件内的追投助手中心（计划监控 / 任务记录 / 素材搜索 / 追投队列 / 日志 / 设置）。"""
+    def open_assistant_dialog(self, key=None):
+        """主页直播间卡片点击入口：打开该直播间的追投助手（计划扫描 / 重建 / 暂停）。"""
         try:
-            assistant_app.open_center(self, sys.modules[__name__])
+            if not key:
+                with lock:
+                    now = time.time()
+                    online = [k for k, mm in store['monitors'].items() if isinstance(mm, dict) and mon_is_online(mm, now)]
+                    key = (online or list(store['monitors'].keys()) or [''])[0]
+            if key:
+                assistant_app.open_center(self, sys.modules[__name__], key)
         except Exception:
             write_crash_log('open_assistant_dialog:\n' + traceback.format_exc())
 
@@ -7579,7 +7950,7 @@ class App(tk.Tk):
         dot.pack(side='left', padx=(0, 6))
         live = tk.Label(top, text='—', font=(F_UI, 12, 'bold'), fg=TEXT, bg=SURFACE, cursor='hand2')
         live.pack(side='left')
-        live.bind('<Button-1>', lambda e, k=key: self.rename_account(k))
+        live.bind('<Button-1>', lambda e, k=key: self.open_assistant_dialog(k))
         pill = tk.Label(top, text='', font=(F_UI, 8, 'bold'), fg=MUTED, bg=SURFACE2, padx=5, pady=1)
         pill.pack(side='left', padx=(8, 0))
         del_l = tk.Label(top, text='删除', font=(F_UI, 8), fg=DIM, bg=SURFACE,
@@ -7642,6 +8013,10 @@ class App(tk.Tk):
         mon_btn.bind('<Button-1>', lambda e, k=key: self.toggle_mon_pause(k))
         plan_l = tk.Label(act, text='', font=(F_UI, 8), fg=MUTED, bg=SURFACE)
         plan_l.pack(side='right')
+        asst_l = tk.Label(act, text='追投助手 →', font=(F_UI, 8, 'bold'), fg=BRAND_D, bg=BRAND_SOFT,
+                          padx=7, pady=2, cursor='hand2')
+        asst_l.pack(side='right', padx=(0, 8))
+        asst_l.bind('<Button-1>', lambda e, k=key: self.open_assistant_dialog(k))
 
         bottom = tk.Frame(b, bg=SURFACE)
         bottom.pack(fill='x', pady=(7, 0))
@@ -7668,7 +8043,7 @@ class App(tk.Tk):
             'acct': acct, 'mode': mode, 'aavid': aavid_l, 'bal': bal, 'day': day,
             'upd': upd, 'extv': extv, 'tasks': tasks_l, 'orange': orange_l, 'red': red_l,
             'start': start_btn, 'del': del_l,
-            'alert_btn': alert_btn, 'mon_btn': mon_btn, 'plan': plan_l,
+            'alert_btn': alert_btn, 'mon_btn': mon_btn, 'plan': plan_l, 'asst': asst_l,
         }
 
     def _set_card_mode(self, w, start_shown, opening=False):
@@ -7792,6 +8167,10 @@ class App(tk.Tk):
             atxt = ('户ID ' + aavid) if aavid else '户ID —'
             if gtitle:
                 atxt += ' · 分组「%s」' % (gtitle[:10] + ('…' if len(gtitle) > 10 else ''))
+            aname = mon_auto_name(m)
+            if aname:
+                atxt += ' · ' + aname[:14]
+            atxt += ' · 绑定%d页' % len(effective_bound_tabs(m))
             w['aavid'].configure(text=atxt)
 
             bal = m.get('balance')
@@ -8484,8 +8863,13 @@ class App(tk.Tk):
                     'plan_types': (dict(m.get('plan_types')) if (m.get('plan_types') is not None and m.get('last_ts')) else None),
                     'ext_ver': m.get('ext_ver') or '',
                     'ext_ver_ts': m.get('ext_ver_ts') or 0,
+                    'alias': m.get('alias') or '',
+                    'tab_no': int(m.get('tab_no') or 0),
+                    'primary_tab_id': int(m.get('primary_tab_id') or 0),
+                    'bind_tabs': (list(m.get('bind_tabs')) if isinstance(m.get('bind_tabs'), list) else None),
+                    'pages': list(m.get('pages') or []),
                 })
-        mons.sort(key=lambda x: (x['live'] or x['name'] or x['key']))
+        mons.sort(key=lambda x: (x.get('tab_no') or 999, x['live'] or x['name'] or x['key']))
         if pruned:
             # 离线账号的旧红色命中被清掉后：提醒窗同步/收起
             if not hits:

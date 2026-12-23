@@ -2,6 +2,38 @@
 
 每次升级版本都会同步更新本仓库的源码、发布包并更新本日志；软件启动时会自动检测本仓库最新 **Release** 判断是否有新版本。
 
+## v1.16.0（2026-12-23）
+
+- 软件版本 **1.16.0**，配套 Chrome 扩展 **1.16.0**。
+- **直播间识别改为按浏览器标签页 + 数字编号**
+  - 卡片标题默认「直播间 #N」，改名后「名称 #N」；数字 = 该直播间主标签在当前浏览器窗口中的标签序号（`monitors.tab_no`）。
+  - 扩展新增 `/tab_layout` 上报：监听 `chrome.tabs` 的移动 / 增删 / 附加 / 分离 / 更新事件（防抖 450ms）上报所有千川标签的 `windowId / index / title / url`；软件 `apply_tab_layout` 更新布局缓存与各直播间 `tab_no / tab_win`，**移动标签页编号实时跟着变**；软件缓存布局到 `last_state.json`。
+  - 直播间的「按账号/分组」只是辅助：`process_report` 先按 `primaryTabId`（主调控页标签 id）与各直播间 `primary_tab_id / bind_tabs` 匹配已有直播间，标签移动到别的标签分组 / 账号键变化也不产生新卡片 / 重复卡片。
+- **绑定标签页（调控页 + 素材页）与未绑定标签页保护**
+  - 每个直播间新增 `bind_tabs: [{tab_id,url,title,kind:'monitor'|'material'|'other'}]`（`None`=旧数据待迁移；`[]`=明确不绑定）；`effective_bound_tabs` 旧数据按旧 `mon_urls` 勾选 + 监控页推导，首次上报后固化。
+  - 主页卡片「设置」重做：`collect_live_room_pages` 按浏览器 + 窗口 + 标签顺序列出全部千川标签页（#编号 + 标题 + 类型：调控页 / 素材页 / 其他页 + 绑定状态：✔ 已绑定本直播间 / 🔒 已绑定：其他直播间 / 🛡 未绑定·受保护）；勾选即可绑定给本直播间（调控页、素材页都能绑）；一个标签页只能属于一个直播间（独占，冲突标签禁用，保存时从其他直播间移除）；保存同步 `mon_urls` 兼容旧逻辑；未绑定标签页受保护。
+  - 扩展新增 `/tabcfg?bid=` 读取绑定表；`collectAllInner` / `reportAcctGroup` 只对 `kind=monitor` 的已绑定标签页 F5 刷新、切今天/筛选、extract、圈选、采集；未绑定 / 素材页只读探测作为候选页上报；去除自动新开计划详情标签的行为（避免打乱标签顺序）。
+  - `runAsstRun` 按 `cmd.monitor` 的绑定标签执行：`monitorSample/scanPage/scanWithMaterials` 只用绑定调控页；`invest/checkMaterials` 只用绑定素材页；`pausePlans` 只用绑定调控页；未绑定 → `no-bound-monitor-tab / no-material-tab`，不再回退到未绑定页（旧版无 `/tabcfg` 时保留按账号 + 旧勾选兼容）。
+  - 修复旧版「按账号/分组」重复卡片问题：同一标签页移动分组后仍按标签页识别到原直播间。
+- **追投助手界面与功能全部重做（入口改为主页直播间卡片点击）**
+  - 移除顶部「🛠 追投助手」按钮；主页卡片标题点击或卡片上「追投助手 →」进入该直播间的助手（`open_center(app, module, mon_key)`）；切换直播间重建窗口。
+  - 新单页简化界面（`AssistantCenterWindow`）：标题为直播间编号 + 自动识别名；信息行显示已绑定的调控页 / 素材页编号与「未绑定标签页受保护」；工具条：自动扫描开关、全选 / 取消勾选 / 批量重建 / 批量暂停；计划列表列：选 / 状态 / 计划名称 / 投放类型 / 预算 / 出价或ROI（放量为时长）/ 消耗 / 素材数 / 素材明细 / 更新时间；下方「计划素材明细」面板显示选中计划的完整素材名称 + ID。
+  - **一键扫描（含素材明细）**：`request_plan_scan(detail=True)` → 绑定调控页执行 `scanWithMaterials {all:true, detail:true}`；`bridge` 支持 `all` 自动读取全部计划素材、`detail` 即使接口旁路有 ID 也悬停素材列读取浮层，返回 `items`（素材名称 + ID）；`dom.readPageMaterials` 的 items 一并回传；软件 `apply_plan_scan` 解析名称/计划ID/状态/追投方式/优化目标/时长/预算/出价/ROI/消耗/素材数量/素材明细。
+  - **自动扫描**：`monitor.process_report` 每次收到某直播间监控页上报后调用 `assistant_app.on_monitor_report(m, key)` → 若开启自动扫描且绑定调控页在线、无进行中扫描 → 后台快速扫描（`detail=false`）；成功后新列表替换旧列表，**已消失计划自动剔除**并写日志（`lastRemoved`）；可随时「同步计划页面」（detail=false）或关闭自动扫描。
+  - **右键菜单**：`重建该计划`、`重建并暂停原计划`、`暂停该计划`；右键行已勾选 → 对全部已勾选计划批量，未勾选 → 仅当前行。
+  - **批量操作**：全选 / 取消勾选后「批量重建」「批量暂停」。
+  - **重建（自动提交再创建）**：软件任务队列 `queue_jobs` + `auto_tick` 顺序执行（一次只发一条页面指令）；重建在绑定素材页执行 `invest`：按计划素材ID勾选原素材 → 点追投 → 填原类型参数（放量：预算 / 时长；控成本ROI：预算 / ROI；控成本出价：预算 / 出价）与原计划名称 → `submit:true` 点击弹窗「提交」并确认，`dom.autoInvestAndFill` 仅在 `opts.submit=true` 时提交（旧追投队列不传 submit 仍绝不点提交）；`bridge.invest` 透传 `submit`。
+  - **重建并暂停**：重建提交成功后任务进入 `stage=pause`，自动在绑定调控页执行 `pausePlans`：按计划名称 / 计划ID 找到行内「暂停 / 暂停追投 / 暂停投放 / 停投 / 停止 / 暂停计划」按钮或 `role=switch` 开关，点击后若出现确认框点「确定 / 确认 / 暂停 / 继续 / 同意」；记录已暂停（原本已暂停 → `already`）；找不到暂停控件或重建失败时如实回报失败，不会暂停原计划、不会误点其他按钮。
+  - **暂停**：单独暂停同样通过 `pausePlans` 在绑定调控页执行；结果回传后更新计划状态为「已暂停」并在列表灰显。
+  - 新助手状态：`assistant.rooms[monKey] = {plans, lastScanAt, lastScanErr, autoScan, scanPendingAt, lastRemoved}`、`assistant.jobs` 重建/暂停队列；`normalize_state` 保留；旧 `assistant.monitor` / `records` / `queue` 等字段与函数保留兼容但新界面不再展示（界面大幅简化）。
+- 修复与优化：主页卡片池补齐 `alias / tab_no / primary_tab_id / bind_tabs / pages`（卡片标题按数字编号显示，副行显示自动识别名 + 已绑定页数）；顶部状态胶囊加宽避免长文字重叠；追投助手表头列宽调整；运行日志 / 使用说明补充 v1.16 功能说明。
+- 验证：
+  - Python 后端 `v1160_test.py`：legacy 绑定推导、`/tab_layout` 编号与移动标签更新、改名带编号、`/tabcfg` 素材/调控分类、按 `primaryTabId` 识别不产生重复卡片、旧数据迁移、扫描含素材明细与剔除已消失、手动/同步/自动扫描指令、重建提交 → 重建并暂停链、失败不暂停、单独暂停，全部通过。
+  - UI `v1160_ui.py`：主页数字标题与「追投助手 →」入口、无顶部追投按钮、新助手单页（素材明细/详情面板/单击勾选/全选/右键范围/批量重建→执行链/重建并暂停链/批量暂停/扫描按钮/自动扫描开关）、直播间设置按编号列出调控/素材/其他页并绑定、独占冲突禁用、未绑定受保护、截图检查；全部通过。
+  - 真实 Chrome CDP `cdp_v1160_test.js`：未绑定页保护、绑定调控页扫描返回 4 条计划与素材明细 items（名称/ID）、未绑定调控页 → `no-bound-monitor-tab`、重建在绑定素材页自动勾素材→填数→提交（页面提交按钮点击 1 次）、`pausePlans` 在绑定调控页暂停计划A并识别计划C原本已暂停（页面只暂停计划A）、移动标签页后扩展自动上报 `/tab_layout`（ctrl 变 index 0）；全部通过。
+  - 纯逻辑对拍 `asst_unit_test.py`（fails=0）通过。
+- 发布包：`release/千川调控预算监控_v1.16.0.zip`（内含扩展 1.16.0）。
+
 ## v1.15.0（2026-12-22）
 
 - 软件版本 **1.15.0**，配套 Chrome 扩展 **1.15.0**（同事「千川追投批量助手 v1.14.0」引擎继续内置，界面与数据全在软件里）。

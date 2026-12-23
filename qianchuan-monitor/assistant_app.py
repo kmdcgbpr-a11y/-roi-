@@ -71,6 +71,8 @@ def default_state():
         'lastCycleAt': 0, 'lastRefreshAt': 0, 'cyclePending': False, 'cyclePendingAt': 0,
         'sampleTab': {},
         'seq': 0,
+        # v1.16.0：按直播间（monitor key）的追投计划扫描结果 + 重建 / 暂停任务队列
+        'rooms': {}, 'jobs': [], 'jobSeq': 0,
     }
 
 
@@ -586,6 +588,23 @@ def normalize_state(raw):
     st['sampleTab'] = {str(k): int(_numf(v, 0)) for k, v in spt.items()
                        if isinstance(v, (int, float)) and int(_numf(v, 0)) > 0}
     st['seq'] = int(_numf(raw.get('seq'), 0))
+    rooms = raw.get('rooms') if isinstance(raw.get('rooms'), dict) else {}
+    for mk, rv in rooms.items():
+        if not isinstance(rv, dict):
+            continue
+        rr = {'plans': {}, 'lastScanAt': int(_numf(rv.get('lastScanAt'), 0)), 'lastScanErr': str(rv.get('lastScanErr') or ''),
+              'autoScan': rv.get('autoScan', True) is not False, 'scanPendingAt': 0,
+              'lastRemoved': [str(x) for x in (rv.get('lastRemoved') or [])][:30]}
+        pl = rv.get('plans') if isinstance(rv.get('plans'), dict) else {}
+        for pk, p in pl.items():
+            if isinstance(p, dict):
+                pp = dict(p); pp['k'] = str(pk)
+                pp['materials'] = [dict(x) for x in (p.get('materials') or []) if isinstance(x, dict)][:300]
+                pp['materialIds'] = [str(x) for x in (p.get('materialIds') or []) if str(x)][:300]
+                rr['plans'][str(pk)] = pp
+        st['rooms'][str(mk)] = rr
+    st['jobs'] = [dict(j) for j in (raw.get('jobs') or []) if isinstance(j, dict)][-200:]
+    st['jobSeq'] = int(_numf(raw.get('jobSeq'), 0))
     return st
 
 
@@ -1255,6 +1274,168 @@ def handle_asst_result(app, payload, m):
     win = _win(app)
     now = _now_ms()
     try:
+        if kind == 'planScan':
+            mon_key = str(pend.get('monitor') or '')
+            label = str(pend.get('label') or '')
+            if ok and res and res.get('ok'):
+                info = apply_plan_scan(m, mon_key, res, bool(pend.get('detail')))
+                extra = ('，剔除已消失计划 %d 条：%s' % (len(info['removed']), '、'.join(info['removed'][:6]) + (' 等' if len(info['removed']) > 6 else ''))) if info.get('removed') else ''
+                _log(m, 'ok', '计划扫描 · %s' % label, '扫描到 %d 条计划%s' % (info['count'], extra))
+                if info.get('removed'):
+                    _log(m, 'info', '剔除已消失计划 · %s' % label, '、'.join(info['removed'][:10]) + (' 等 %d 条' % len(info['removed']) if len(info['removed']) > 10 else ''))
+                if win is not None:
+                    try:
+                        win.refresh_all()
+                        win.set_status('扫描完成：%d 条计划%s%s' % (info['count'], ('，剔除已消失 %d 条' % len(info['removed'])) if info.get('removed') else '', '' if pend.get('detail') else '（快速同步）'))
+                    except Exception:
+                        pass
+            else:
+                raw_err = err or ((res or {}).get('error') if isinstance(res, dict) else '') or '扫描失败'
+                msg = _scan_err_text(raw_err)
+                with m.lock:
+                    r2 = _room_state(_st(m), mon_key)
+                    r2['lastScanErr'] = msg
+                    r2['scanPendingAt'] = 0
+                _log(m, 'warn', '计划扫描失败 · %s' % label, msg)
+                if win is not None:
+                    try:
+                        win.refresh_all(); win.set_status('扫描失败：' + msg, warn=True)
+                    except Exception:
+                        pass
+            m.save_snapshot()
+            return
+
+        if kind == 'rebuildInvest':
+            jid = str(pend.get('jobId') or '')
+            mon_key = str(pend.get('monitor') or '')
+            plan_key = str(pend.get('planKey') or '')
+            plan_name = str(pend.get('label') or '')
+            with m.lock:
+                st = _st(m)
+                job = next((x for x in (st.get('jobs') or []) if x.get('jid') == jid), None)
+                if job is not None:
+                    plan_name = plan_name or job.get('planName') or ''
+                    job['updatedAt'] = now
+            ok_done = False
+            note = ''
+            filled_txt = ''
+            if not ok:
+                note = _err_text(err, '重建失败')
+            elif not res:
+                note = '页面没有返回结果'
+            elif res.get('aborted'):
+                note = str(res.get('reason') or '素材勾选未全部生效，未点追投')
+            else:
+                r2 = res.get('res') if isinstance(res.get('res'), dict) else None
+                if r2 and r2.get('ok') and r2.get('submitClicked'):
+                    ok_done = True
+                    filled_txt = '；'.join('%s=%s' % (f.get('label'), f.get('actual')) for f in (r2.get('filled') or []))
+                else:
+                    if r2:
+                        note = str(r2.get('error') or '') or ('；'.join(r2.get('warnings') or []) or ('缺失：' + '、'.join(r2.get('missingFields') or []))) or ('填写字段：' + '、'.join(r2.get('missingValues') or []))
+                        if r2.get('ok') and not r2.get('submitClicked'):
+                            note = '数据已填好但提交未确认（页面没有出现提交成功确认）'
+                    note = note or '重建未提交'
+            if ok_done:
+                with m.lock:
+                    st = _st(m)
+                    job = next((x for x in (st.get('jobs') or []) if x.get('jid') == jid), None)
+                    action = (job or {}).get('action') or 'rebuild'
+                    if job is not None:
+                        if action == 'rebuild_pause':
+                            job['status'] = 'queued'; job['stage'] = 'pause'
+                            job['note'] = '重建已提交，接着暂停原计划…'
+                        else:
+                            job['status'] = 'done'; job['stage'] = 'rebuild'; job['note'] = '已重建并提交'
+                    room = _room_state(st, mon_key)
+                    pp = (room.get('plans') or {}).get(plan_key)
+                    if pp is not None:
+                        pp['rebuiltAt'] = now
+                        pp['lastMsg'] = '已重建并提交' + (('（%s）' % filled_txt[:80]) if filled_txt else '')
+                _log(m, 'ok', '重建计划已提交 · %s' % plan_name, filled_txt or '已在素材页勾选原素材 → 追投 → 填数 → 提交')
+                if win is not None:
+                    try:
+                        win.refresh_plans(); win.set_status('已重建并提交：%s%s' % (plan_name[:20], '，接着暂停原计划…' if action == 'rebuild_pause' else ''))
+                    except Exception:
+                        pass
+            else:
+                with m.lock:
+                    st = _st(m)
+                    job = next((x for x in (st.get('jobs') or []) if x.get('jid') == jid), None)
+                    if job is not None:
+                        job['status'] = 'failed'; job['note'] = str(note or '重建失败')[:200]; job['updatedAt'] = now
+                _log(m, 'warn', '重建计划失败 · %s' % plan_name, str(note or '重建失败')[:240])
+                if win is not None:
+                    try:
+                        win.refresh_plans(); win.set_status('重建失败：%s（%s）' % (plan_name[:16], str(note or '')[:80]), warn=True)
+                    except Exception:
+                        pass
+            m.save_snapshot()
+            return
+
+        if kind == 'pausePlans':
+            jid = str(pend.get('jobId') or '')
+            mon_key = str(pend.get('monitor') or '')
+            for name_pl in pend.get('label', '').split('、'):
+                pass
+            results = (res.get('results') if isinstance(res, dict) and isinstance(res.get('results'), list) else [])
+            if not ok or not results:
+                msg = _err_text(err or ((res or {}).get('error') if isinstance(res, dict) else ''), '暂停失败')
+                with m.lock:
+                    st = _st(m)
+                    job = next((x for x in (st.get('jobs') or []) if x.get('jid') == jid), None)
+                    if job is not None:
+                        job['status'] = 'failed'; job['note'] = msg[:200]; job['updatedAt'] = now
+                _log(m, 'warn', '暂停计划失败', msg)
+                if win is not None:
+                    try:
+                        win.refresh_plans(); win.set_status('暂停失败：' + msg[:120], warn=True)
+                    except Exception:
+                        pass
+                m.save_snapshot()
+                return
+            ok_names = []; fail_msgs = []
+            with m.lock:
+                st = _st(m)
+                room = _room_state(st, mon_key)
+                plans = room.get('plans') or {}
+                for rr in results:
+                    nm = str(rr.get('name') or ''); pid = str(rr.get('planId') or rr.get('id') or '')
+                    hit = None
+                    for pp in plans.values():
+                        if (pid and str(pp.get('planId') or '') == pid) or (nm and name_key(pp.get('name') or '') == name_key(nm)):
+                            hit = pp; break
+                    if rr.get('ok'):
+                        if hit is not None:
+                            hit['pausedByUser'] = True
+                            hit['statusText'] = '已暂停'
+                            hit['statusKind'] = 'paused'
+                            hit['lastMsg'] = '已在页面暂停' + ('（原本已暂停）' if rr.get('already') else '')
+                        ok_names.append(hit.get('name') if hit is not None else (nm or pid))
+                    else:
+                        fail_msgs.append('%s：%s' % (nm or pid or '计划', rr.get('error') or '暂停失败'))
+                job = next((x for x in (st.get('jobs') or []) if x.get('jid') == jid), None)
+                if job is not None:
+                    if fail_msgs and not ok_names:
+                        job['status'] = 'failed'; job['note'] = '；'.join(fail_msgs)[:200]
+                    elif fail_msgs:
+                        job['status'] = 'failed'; job['note'] = ('已暂停 %d 条；失败：' % len(ok_names)) + '；'.join(fail_msgs)[:160]
+                    else:
+                        job['status'] = 'done'; job['note'] = '已暂停 %d 条' % len(ok_names)
+                    job['updatedAt'] = now
+            if ok_names:
+                _log(m, 'ok', '暂停计划 · 已暂停 %d 条' % len(ok_names), '、'.join(ok_names[:8]) + (' 等' if len(ok_names) > 8 else ''))
+            if fail_msgs:
+                _log(m, 'warn', '部分计划暂停失败', '；'.join(fail_msgs[:6]))
+            if win is not None:
+                try:
+                    win.refresh_plans()
+                    win.set_status(('已暂停 %d 条计划' % len(ok_names)) + (('；失败：' + '；'.join(fail_msgs[:2])) if fail_msgs else '') if ok_names else ('暂停失败：' + '；'.join(fail_msgs[:2])), warn=not ok_names)
+                except Exception:
+                    pass
+            m.save_snapshot()
+            return
+
         if kind == 'monitorSample':
             cycle = bool(pend.get('cycle'))
             sample_ok = bool(ok and res.get('ok'))
@@ -1737,80 +1918,404 @@ def _after_cycle_sample(app, m, bid, sample_ok):
 
 
 def auto_tick(app, m):
-    """主界面每 1 秒调用一次：每 5 分钟（intervalSec，默认 300）一个联动周期 —
-       先让「目标账号」在其勾选的监控网页上后台只读采样追投任务/计划列表页（不切标签、不刷新）；
-       采样完成后（_after_cycle_sample）再触发原本的 5 分钟刷新一次调控页并采集。
-       监控关闭时仍按 5 分钟刷新调控页。"""
+    """主界面每 1 秒调用：处理重建 / 暂停任务队列（一次只发一条页面指令，按顺序执行）。"""
     try:
         now = time.time()
+        job = None
         with m.lock:
             st = m.store.get('assistant')
-            if not isinstance(st, dict) or 'settings' not in st:
-                return
-            cfg = mon_config(st['settings'].get('monitor'))
-            interval = max(20.0, number_float(cfg.get('intervalSec'), 300.0))
-            if not m.store.get('monitors'):
+            if not isinstance(st, dict):
                 return
             pend = m.store.get('asst_pending') or {}
-            if any(p.get('kind') == 'monitorSample' and now - p.get('ts', 0) < 120 for p in pend.values()):
+            if any(p.get('kind') in ('rebuildInvest', 'pausePlans') and now - p.get('ts', 0) < 150 for p in pend.values()):
                 return
-            if st.get('cyclePending'):
-                ts = number_float(st.get('cyclePendingAt'), 0) / 1000.0
-                if now - ts < 45:
-                    return
-                st['cyclePending'] = False
-            last = number_float(st.get('lastCycleAt'), 0) or number_float(st.get('lastAutoAt'), 0)
-            if now - last < interval:
+            jobs = st.get('jobs') if isinstance(st.get('jobs'), list) else []
+            # 超时保护：running 超过 150 秒未回传 → 记为失败，继续后面的
+            for j in jobs:
+                if j.get('status') == 'running' and now - float(j.get('updatedAt') or 0) / 1000.0 > 150:
+                    j['status'] = 'failed'; j['note'] = '页面响应超时（150 秒未回传）'; j['updatedAt'] = _now_ms()
+            job = next((j for j in jobs if j.get('status') == 'queued'), None)
+            if job is None:
                 return
-            st['lastCycleAt'] = now
-            st['lastAutoAt'] = now  # 兼容旧字段
-            enable = bool(cfg.get('enabled', True))
-            if enable:
-                st['cyclePending'] = True
-                st['cyclePendingAt'] = int(now * 1000)
-            else:
-                st['cyclePending'] = False
-        if not enable:
-            # 计划监控关闭：依然每 5 分钟刷新一次调控页（原行为）
-            try:
-                m.request_report(refresh=True)
-            except Exception:
-                pass
-            with m.lock:
-                _st(m)['lastRefreshAt'] = now
-            return
-        tgt = target_account(m)
-        accs = accounts(m)
-        if tgt is not None and not tgt.get('online'):
-            alt = next((a for a in accs if a.get('online')), None)
-            if alt is not None:
-                tgt = alt
-        if tgt is None or not tgt.get('online'):
-            with m.lock:
-                _st(m)['cyclePending'] = False
-            return
-        with m.lock:
-            st = _st(m)
-            sp = st.get('sampleTab') or {}
-            tab_id = sp.get(tgt['key']) if sp.get(tgt['key']) is not None else sp.get(tgt['bid'])
-            if tab_id is not None:
-                tab_id = int(tab_id)
-        rid, msg = enqueue_run(m, 'monitorSample',
-                               {'acct': tgt['acct'], 'monitor': tgt['key'], 'bound_url': tgt['bound_url']},
-                               browser_id=tgt['bid'], tab_id=tab_id, kind='monitorSample',
-                               meta={'label': tgt['label'], 'cycle': True, 'monitor': tgt['key'], 'acct': tgt['acct']},
-                               manual=False, max_ms=30000)
-        if rid is None:
-            with m.lock:
-                _st(m)['cyclePending'] = False
-            _log(m, 'warn', '计划监控采样未发送', msg)
-            try:
-                m.request_report(refresh=True)
-            except Exception:
-                pass
+            jid = job.get('jid')
+        _start_job(app, m, jid)
     except Exception:
         try:
             m.write_crash_log('assistant auto_tick:\n' + traceback.format_exc())
+        except Exception:
+            pass
+
+
+def _plan_scan_kind(p):
+    q = {'modeText': p.get('modeText') or '', 'goalText': p.get('goalText') or '',
+         'lastRoi': p.get('roi'), 'lastRoi1h': p.get('roi1h'), 'lastBid': p.get('bid')}
+    return plan_rebuild_kind(q)
+
+
+def scan_plan_kind(p):
+    return _plan_scan_kind(p or {})
+
+
+def _raw_by_key(raw, *keys):
+    for k, v in (raw or {}).items():
+        ks = str(k)
+        for want in keys:
+            if callable(want):
+                if want(ks):
+                    return v
+            elif ks == want or want in ks:
+                return v
+    return ''
+
+
+def _plan_from_scan(rec, mat_map, now):
+    """把一次扫描到的记录（QFDom.scanPage record）转成新助手计划条目。"""
+    rec = rec if isinstance(rec, dict) else {}
+    fields = rec.get('fields') if isinstance(rec.get('fields'), dict) else {}
+    raw = rec.get('raw') if isinstance(rec.get('raw'), dict) else {}
+    name = str(rec.get('name') or fields.get('planName') or '').strip()
+    pid = str(rec.get('planId') or fields.get('planId') or '').strip()
+    rid = str(rec.get('id') or pid or ('name:' + name))
+    k = ('p:' + pid) if pid else ('n:' + name_key(name))
+    modeText = str(fields.get('chaseMode') or fields.get('deliveryMode') or '').strip()
+    if not modeText:
+        mv = _raw_by_key(raw, '追投方式', '追投类型', '投放方式', '投放类型')
+        if mv and norm(mv) not in ('-', '--'):
+            modeText = norm(mv)
+    goalText = str(fields.get('conversionGoal') or '').strip()
+    if not goalText:
+        gv = _raw_by_key(raw, '优化目标', '转化目标')
+        if gv and norm(gv) not in ('-', '--'):
+            goalText = norm(gv)
+    durText = str(fields.get('duration') or '').strip()
+    if not durText:
+        dv = _raw_by_key(raw, '追投时长', '调控时长')
+        if dv and norm(dv) not in ('-', '--'):
+            durText = norm(dv)
+
+    def numf(v, alt_keys=()):
+        if v is not None and str(v).strip() not in ('', '-', '--'):
+            x = mon_num(v)
+            if x is not None:
+                return x
+        for kk in alt_keys:
+            vv = _raw_by_key(raw, kk)
+            if vv and norm(vv) not in ('-', '--'):
+                x = mon_num(vv)
+                if x is not None:
+                    return x
+        return None
+    budget = numf(fields.get('budget'), ('调控预算', '预算'))
+    bid = numf(fields.get('bid'), ('出价',))
+    roi = numf(fields.get('roi'), ('支付ROI目标', 'ROI目标'))
+    roi1h = numf(fields.get('roi1h'), ('1小时净成交ROI目标', '1小时ROI目标'))
+    cost = None
+    for kk, vv in raw.items():
+        ks = str(kk)
+        if '消耗' in ks and not any(x in ks.lower() for x in ('roi', '成本', '率', '订单', '成交')):
+            cost = mon_num(vv)
+            if cost is not None:
+                break
+    statusText = str(fields.get('status') or '').strip()
+    if not statusText:
+        sv = _raw_by_key(raw, '状态')
+        statusText = norm(sv) if sv else ''
+    mm = mat_map.get(rid) or mat_map.get(pid) or mat_map.get(name_key(name)) or {}
+    items = []
+    for it in (mm.get('items') or []):
+        if isinstance(it, dict) and it.get('id'):
+            items.append({'id': str(it.get('id')), 'name': str(it.get('name') or '')[:120]})
+    ids = [str(x) for x in (mm.get('ids') or rec.get('materialIds') or []) if str(x)]
+    if not items and ids:
+        items = [{'id': x, 'name': ''} for x in ids]
+    if not ids and items:
+        ids = [x['id'] for x in items]
+    mcount = int(_numf(rec.get('materialCount'), len(ids) or 0))
+    return {'k': k, 'id': rid, 'planId': pid, 'name': name or pid or '未命名计划',
+            'statusText': statusText[:24], 'statusKind': mon_status_kind(statusText),
+            'modeText': modeText[:40], 'goalText': goalText[:40], 'durationText': durText[:60],
+            'budget': budget, 'bid': bid, 'roi': roi, 'roi1h': roi1h, 'cost': cost,
+            'materialCount': max(mcount, len(ids)), 'materialIds': ids[:300], 'materials': items[:300],
+            'materialError': str(mm.get('error') or '')[:120], 'matSource': str(mm.get('source') or ''),
+            'updatedAt': now, 'pausedByUser': False, 'rebuiltAt': 0, 'lastMsg': ''}
+
+
+def apply_plan_scan(m, mon_key, res, detail=True):
+    """把一次计划扫描结果写入该直播间：新计划列表替换旧列表，已消失的剔除并记录。"""
+    now = _now_ms()
+    res = res if isinstance(res, dict) else {}
+    recs = res.get('records') if isinstance(res.get('records'), list) else []
+    mat_map = {}
+    for x in (res.get('materials') or []):
+        if not isinstance(x, dict):
+            continue
+        for kk in (str(x.get('id') or ''), str(x.get('planId') or ''), name_key(x.get('name') or '')):
+            if kk:
+                mat_map[kk] = x
+    new = {}
+    for rec in recs:
+        try:
+            p = _plan_from_scan(rec, mat_map, now)
+        except Exception:
+            continue
+        if not p['planId'] and not p['name']:
+            continue
+        new[p['k']] = p
+    with m.lock:
+        st = _st(m)
+        room = _room_state(st, mon_key)
+        old = room.get('plans') if isinstance(room.get('plans'), dict) else {}
+        for k, p in new.items():
+            op = old.get(k)
+            if op:
+                p['pausedByUser'] = bool(op.get('pausedByUser'))
+                p['rebuiltAt'] = int(op.get('rebuiltAt') or 0)
+                p['lastMsg'] = str(op.get('lastMsg') or '')
+        removed = []
+        for k, op in old.items():
+            if k not in new:
+                removed.append(op.get('name') or op.get('id') or str(k))
+        room['plans'] = new
+        room['lastScanAt'] = now
+        room['lastScanErr'] = ''
+        room['scanPendingAt'] = 0
+        room['lastRemoved'] = removed[:30]
+    return {'count': len(new), 'removed': removed}
+
+
+def _room_state(st, mon_key):
+    rooms = st.setdefault('rooms', {})
+    r = rooms.get(mon_key)
+    if not isinstance(r, dict):
+        r = {'plans': {}, 'lastScanAt': 0, 'lastScanErr': '', 'autoScan': True, 'scanPendingAt': 0, 'lastRemoved': []}
+        rooms[mon_key] = r
+    r.setdefault('plans', {})
+    r.setdefault('lastScanAt', 0)
+    r.setdefault('lastScanErr', '')
+    r.setdefault('autoScan', True)
+    r.setdefault('scanPendingAt', 0)
+    r.setdefault('lastRemoved', [])
+    return r
+
+
+def room_state(m, mon_key):
+    with m.lock:
+        return json.loads(json.dumps(_room_state(_st(m), mon_key), ensure_ascii=False))
+
+
+def _scan_err_text(emsg):
+    e = str(emsg or '')
+    mp = {'no-bound-monitor-tab': '该直播间还没有绑定调控页（追投页）—— 请在主页卡片「设置」里勾选绑定调控页标签',
+          'no-bound-tab': '该直播间还没有绑定任何标签页 —— 请在主页卡片「设置」里勾选绑定',
+          'no-material-tab': '该直播间还没有绑定素材页 —— 请在主页卡片「设置」里勾选绑定素材页（素材列表页）',
+          'no-account-tab': '该账号没有打开的千川标签页',
+          'no-ticked-page': '目标账号勾选的监控网页都未打开',
+          'assistant-not-ready': '页面桥还没就绪，请在千川页面按 F5 刷新后再试'}
+    if e in mp:
+        return mp[e]
+    return _err_text(e, '操作失败')
+
+
+def request_plan_scan(app, m, mon_key, detail=True, manual=True):
+    """一键扫描 / 同步 / 自动扫描：在该直播间绑定的「调控页（追投页）」上扫描追投计划（含素材明细）。"""
+    with m.lock:
+        st = _st(m)
+        mon = (m.store.get('monitors') or {}).get(mon_key)
+        if not isinstance(mon, dict):
+            return None
+        room = _room_state(st, mon_key)
+        now_ms = _now_ms()
+        if room.get('scanPendingAt') and now_ms - int(room.get('scanPendingAt') or 0) < 35000:
+            if manual:
+                w = _win(app)
+                if w:
+                    w.set_status('正在扫描中，请稍候…')
+            return None
+        room['scanPendingAt'] = now_ms
+        room['lastScanErr'] = ''
+        acct = str(mon.get('acct') or '')
+        bid = str(mon.get('browser_id') or '')
+        try:
+            label = m.mon_display(mon) or ''
+        except Exception:
+            label = str(mon.get('name') or '')
+        bts = m.effective_bound_tabs(mon)
+        prim = next((x for x in bts if x.get('kind') == 'monitor'), None)
+        tab_id = int(prim['tab_id']) if prim else None
+        has_ctrl = bool(prim)
+    if not has_ctrl:
+        with m.lock:
+            _room_state(_st(m), mon_key)['scanPendingAt'] = 0
+        if manual:
+            msg = '该直播间还没有绑定调控页（追投页）—— 请在主页卡片「设置」里勾选绑定调控页标签后再扫描'
+            _log(m, 'warn', '计划扫描未发送', msg)
+            w = _win(app)
+            if w:
+                w.set_status(msg, warn=True)
+        return None
+    args = {'settings': {}, 'all': True, 'detail': bool(detail), 'timeout': (1400 if detail else 900), 'apiMs': 120,
+            'acct': acct, 'monitor': mon_key, 'bound_url': str(mon.get('bind_url') or '')}
+    rid, msg = enqueue_run(m, 'scanWithMaterials', args, browser_id=bid, tab_id=tab_id, kind='planScan',
+                           meta={'label': label, 'monitor': mon_key, 'acct': acct, 'detail': bool(detail)},
+                           manual=manual, max_ms=(180000 if detail else 90000))
+    if rid is None:
+        with m.lock:
+            r2 = _room_state(_st(m), mon_key); r2['scanPendingAt'] = 0; r2['lastScanErr'] = msg
+        if manual:
+            _log(m, 'warn', '计划扫描未发送', msg)
+            w = _win(app)
+            if w:
+                w.set_status('扫描未发送：' + msg, warn=True)
+        return None
+    if manual:
+        _log(m, 'info', '开始扫描追投计划 · %s' % label,
+             '在绑定的调控页 %s 扫描计划%s' % (('#%s' % (next((x.get('tab_no') or '?' if False else ''),) or '')) if False else '', '（含素材明细）' if detail else '（快速同步）'))
+        w = _win(app)
+        if w:
+            w.set_status('正在扫描绑定的调控页（追投页）…%s' % ('包含计划内素材明细，可能需要几十秒' if detail else '快速同步计划列表'))
+    return rid
+
+
+def on_monitor_report(m, mon_key):
+    """监控页刷新并上报后：自动扫描该直播间的追投计划（剔除已消失计划）。"""
+    try:
+        with m.lock:
+            st = m.store.get('assistant')
+            if not isinstance(st, dict):
+                return
+            room = _room_state(st, mon_key)
+            if room.get('autoScan', True) is False:
+                return
+            pend = int(room.get('scanPendingAt') or 0)
+            if pend and _now_ms() - pend < 45000:
+                return
+            mon = (m.store.get('monitors') or {}).get(mon_key)
+            if not isinstance(mon, dict) or not m.mon_is_online(mon):
+                return
+            if not any(x.get('kind') == 'monitor' for x in m.effective_bound_tabs(mon)):
+                return
+        request_plan_scan(None, m, mon_key, detail=False, manual=False)
+    except Exception:
+        try:
+            m.write_crash_log('on_monitor_report:\n' + traceback.format_exc())
+        except Exception:
+            pass
+
+
+def queue_jobs(m, mon_key, plan_keys, action):
+    """把重建 / 重建并暂停 / 暂停 加入任务队列（一次只执行一条，不并发点页面）。返回新增任务数。"""
+    action = action if action in ('rebuild', 'rebuild_pause', 'pause') else 'rebuild'
+    added = 0
+    with m.lock:
+        st = _st(m)
+        room = _room_state(st, mon_key)
+        plans = room.get('plans') or {}
+        jobs = st.setdefault('jobs', [])
+        for k in list(plan_keys or []):
+            p = plans.get(k)
+            if not p:
+                continue
+            if any(j.get('monKey') == mon_key and j.get('planKey') == k and j.get('action') == action
+                   and j.get('status') in ('queued', 'running') for j in jobs):
+                continue
+            st['jobSeq'] = int(st.get('jobSeq') or 0) + 1
+            jobs.append({'jid': 'j%d' % st['jobSeq'], 'monKey': mon_key, 'planKey': k, 'planName': p.get('name') or '',
+                         'action': action, 'stage': '', 'status': 'queued', 'note': '', 'createdAt': _now_ms(), 'updatedAt': _now_ms()})
+            added += 1
+        jobs[:] = jobs[-200:]
+    if added:
+        try:
+            m.save_snapshot()
+        except Exception:
+            pass
+    return added
+
+
+def _job_fail(m, jid, note, win=None):
+    with m.lock:
+        st = _st(m)
+        j = next((x for x in (st.get('jobs') or []) if x.get('jid') == jid), None)
+        if j:
+            j['status'] = 'failed'; j['note'] = str(note or '失败')[:200]; j['updatedAt'] = _now_ms()
+        return dict(j or {})
+
+
+def _start_job(app, m, jid):
+    """发起队列里第一条待执行任务（由 auto_tick 调用）。"""
+    with m.lock:
+        st = _st(m)
+        jobs = st.get('jobs') or []
+        job = next((j for j in jobs if j.get('jid') == jid), None)
+        if job is None or job.get('status') != 'queued':
+            return
+        mon_key = str(job.get('monKey') or '')
+        mon = (m.store.get('monitors') or {}).get(mon_key)
+        if not isinstance(mon, dict):
+            job['status'] = 'failed'; job['note'] = '直播间已不存在'; job['updatedAt'] = _now_ms(); return
+        if not m.mon_is_online(mon):
+            job['status'] = 'failed'; job['note'] = '该直播间浏览器不在线'; job['updatedAt'] = _now_ms(); return
+        room = _room_state(st, mon_key)
+        p = (room.get('plans') or {}).get(job.get('planKey'))
+        if not p:
+            job['status'] = 'failed'; job['note'] = '计划已不在列表中'; job['updatedAt'] = _now_ms(); return
+        action = job.get('action') or 'rebuild'
+        stage = job.get('stage') or ''
+        acct = str(mon.get('acct') or '')
+        label = m.mon_display(mon) or ''
+        bts = m.effective_bound_tabs(mon)
+        if action == 'pause' or (action == 'rebuild_pause' and stage == 'pause'):
+            prim = next((x for x in bts if x.get('kind') == 'monitor'), None)
+            if not prim:
+                job['status'] = 'failed'; job['note'] = '还没有绑定调控页，无法暂停计划'; job['updatedAt'] = _now_ms(); return
+            tab_id = int(prim['tab_id'])
+            targets = [{'id': p.get('id') or '', 'planId': p.get('planId') or '', 'name': p.get('name') or ''}]
+            job['status'] = 'running'; job['stage'] = 'pause'; job['updatedAt'] = _now_ms()
+            fn = 'pausePlans'; args = {'targets': targets, 'monitor': mon_key, 'acct': acct}
+            kind = 'pausePlans'; max_ms = 60000
+        else:
+            bmat = [x for x in bts if x.get('kind') == 'material']
+            if not bmat:
+                job['status'] = 'failed'; job['note'] = '还没有绑定素材页 —— 请在主页卡片「设置」里勾选绑定素材页（素材列表页）'; job['updatedAt'] = _now_ms(); return
+            tab_id = int(bmat[0]['tab_id'])
+            ids = list(p.get('materialIds') or [])
+            if not ids:
+                job['status'] = 'failed'; job['note'] = '该计划没有读到素材ID，请先点「一键扫描（含素材明细）」再重建'; job['updatedAt'] = _now_ms(); return
+            mode, opt = _plan_scan_kind(p)
+            fields = {'budget': numstr(p.get('budget')) if p.get('budget') is not None else '',
+                      'bid': numstr(p.get('bid')) if p.get('bid') is not None else '',
+                      'roi': numstr(p.get('roi')) if p.get('roi') is not None else '',
+                      'roi1h': numstr(p.get('roi1h')) if p.get('roi1h') is not None else ''}
+            md = re.search(r'\d+(?:\.\d+)?', str(p.get('durationText') or ''))
+            fields['duration'] = md.group(0) if md else ''
+            rec = {'name': p.get('name') or '', 'fields': fields}
+            built = build_invest(rec, mode, opt or 'auto', template=None, task_name=p.get('name') or None)
+            if mode == 'cost' and built['optimize'] == 'bid' and not built['values'].get('bid'):
+                job['status'] = 'failed'; job['note'] = '缺少出价数值，无法重建'; job['updatedAt'] = _now_ms(); return
+            if mode == 'cost' and built['optimize'] == 'roi' and not (built['values'].get('roi') or built['values'].get('roi1h')):
+                job['status'] = 'failed'; job['note'] = '缺少 ROI 目标数值，无法重建'; job['updatedAt'] = _now_ms(); return
+            job['status'] = 'running'; job['stage'] = 'rebuild'; job['updatedAt'] = _now_ms()
+            fn = 'invest'; kind = 'rebuildInvest'; max_ms = 240000
+            args = {'targetIds': ids, 'mode': mode, 'optimize': built['optimize'],
+                    'values': built['values'], 'uncheckExtra': True, 'submit': True,
+                    'monitor': mon_key, 'acct': acct, 'bound_url': str(mon.get('bind_url') or '')}
+            job['note'] = '正在素材页勾选素材 → 追投 → 填数 → 提交…'
+    rid, msg = enqueue_run(m, fn, args, browser_id=str(mon.get('browser_id') or ''), tab_id=tab_id, kind=kind,
+                           meta={'jobId': jid, 'monitor': mon_key, 'acct': acct, 'label': label,
+                                 'planKey': job.get('planKey')}, manual=True, max_ms=max_ms)
+    if rid is None:
+        _job_fail(m, jid, '发送指令失败：' + msg)
+        _log(m, 'warn', '追投任务未发送 · %s' % (job.get('planName') or ''), msg)
+    else:
+        _log(m, 'info', ('暂停计划' if kind == 'pausePlans' else '重建计划') + ' · 开始执行',
+             '%s（直播间 %s）' % (job.get('planName') or '', label))
+    try:
+        m.save_snapshot()
+    except Exception:
+        pass
+    w = _win(app)
+    if w is not None:
+        try:
+            w.refresh_plans()
         except Exception:
             pass
 
@@ -2047,7 +2552,6 @@ HELP_TEXT = '''【追投助手 · 使用说明】
 
 
 def _compact_remain(rm):
-    """计划监控「剩余」列用的紧凑文字（避免列宽不够被裁切）。"""
     if rm is None:
         return '-'
     try:
@@ -2065,23 +2569,28 @@ def _compact_remain(rm):
     return ('约%d时%d分' % (h, m)) if m else ('约%d时' % h)
 
 
-class AssistantCenterWindow(tk.Toplevel):
-    """追投助手中心（小清新界面）：计划监控 / 任务记录 / 素材搜索 / 追投队列 / 运行日志 / 设置与说明。"""
+def _job_active_for(jobs, plan_key):
+    for j in jobs:
+        if j.get('planKey') == plan_key and j.get('status') in ('queued', 'running'):
+            return j
+    return None
 
-    def __init__(self, app, m):
+
+class AssistantCenterWindow(tk.Toplevel):
+    """v1.16.0 追投助手（单直播间简化版）：从主页直播间卡片点击进入。
+    一键扫描绑定的调控页（追投页）计划（含计划内素材明细）、计划列表右键重建 / 重建并暂停、
+    自动扫描（监控页刷新后）、手动同步、勾选批量重建 / 批量暂停。"""
+
+    def __init__(self, app, m, mon_key):
         super().__init__(app)
         self.app = app
         self.m = m
+        self.mon_key = str(mon_key or '')
         self._alive = True
-        self.mon_filter = 'all'
-        self._mon_map = {}
-        self._mon_checked = set()
-        self._mon_shown = []
-        self._acct_list = []
-        self._bids = []
-        self.mon_scope = 'target'
-        self.rec_acct = ''
-        self.search_acct = ''
+        self._checked = set()
+        self._row_map = {}
+        self._sel_key = ''
+        self._plans_cache = {}
         self.title('追投助手')
         try:
             m.apply_icon(self)
@@ -2089,14 +2598,14 @@ class AssistantCenterWindow(tk.Toplevel):
             pass
         self.configure(bg=m.BG)
         try:
-            m._center_popup(self, app, 1280, 880)
+            m._center_popup(self, app, 1120, 780)
         except Exception:
-            self.geometry('1280x880+70+40')
-        self.minsize(1080, 700)
+            self.geometry('1120x780+80+50')
+        self.minsize(960, 680)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self._build()
         self.refresh_all()
-        self.after(1800, self._tick)
+        self.after(1500, self._tick)
 
     def alive(self):
         try:
@@ -2116,621 +2625,338 @@ class AssistantCenterWindow(tk.Toplevel):
         except Exception:
             pass
 
-    # ── 界面搭建 ──
+    # ── 界面 ──
     def _build(self):
         m = self.m
-        self._style_ttk()
         head = tk.Frame(self, bg=m.BG)
-        head.pack(fill='x', padx=20, pady=(14, 8))
+        head.pack(fill='x', padx=20, pady=(14, 4))
         left = tk.Frame(head, bg=m.BG)
         left.pack(side='left')
         tk.Label(left, text='追投助手', font=(m.F_UI, 16, 'bold'), fg=m.TEXT, bg=m.BG).pack(side='left')
+        self.room_var = tk.StringVar(value='')
+        self.room_l = tk.Label(left, textvariable=self.room_var, font=(m.F_UI, 13, 'bold'), fg=m.BRAND_D, bg=m.BG)
+        self.room_l.pack(side='left', padx=(12, 0))
         right = tk.Frame(head, bg=m.BG)
-        right.pack(side='right', anchor='n', pady=(4, 0))
-        tk.Label(right, text='目标账号', font=(m.F_UI, 9, 'bold'), fg=m.MUTED, bg=m.BG).pack(side='left')
-        self.brow_var = tk.StringVar()
-        self.brow_cb = ttk.Combobox(right, textvariable=self.brow_var, state='readonly', width=56,
-                                    font=(m.F_UI, 9), style='Asst.TCombobox')
-        self.brow_cb.pack(side='left', padx=(6, 0))
-        self.brow_cb.bind('<<ComboboxSelected>>', self._on_brow)
+        right.pack(side='right')
+        m._mini_btn(right, '一键扫描（含素材明细）', self.act_scan, primary=True).pack(side='left', padx=(0, 6))
+        m._mini_btn(right, '同步计划页面', self.act_sync).pack(side='left', padx=(0, 6))
+        m._mini_btn(right, '关闭', self.close).pack(side='left')
 
-        # 底部状态栏（先占住，避免被内容挤出）
-        bar = tk.Frame(self, bg=m.BG)
-        bar.pack(side='bottom', fill='x', padx=20, pady=(0, 10))
-        self.status_l = tk.Label(bar, text='就绪', font=(m.F_UI, 9), fg=m.MUTED, bg=m.BG, anchor='w')
-        self.status_l.pack(side='left', fill='x', expand=True)
-        m._mini_btn(bar, '关闭', self.close).pack(side='right')
+        self.info_var = tk.StringVar(value='')
+        tk.Label(self, textvariable=self.info_var, font=(m.F_UI, 9), fg=m.MUTED, bg=m.BG,
+                 justify='left', anchor='w', wraplength=1050).pack(fill='x', padx=20, pady=(2, 6))
 
-        self.nb = ttk.Notebook(self, style='Asst.TNotebook')
-        self.nb.pack(fill='both', expand=True, padx=16, pady=(2, 8))
-        self._build_monitor_tab()
-        self._build_records_tab()
-        self._build_search_tab()
-        self._build_queue_tab()
-        self._build_logs_tab()
-        self._build_settings_tab()
+        body = tk.Frame(self, bg=m.SURFACE, highlightbackground=m.LINE, highlightthickness=1)
+        body.pack(fill='both', expand=True, padx=16, pady=(0, 8))
 
-        self._style_tree(self.tree_mon)
-        self._style_tree(self.tree_rec)
-        self._style_tree(self.tree_search)
-        self._style_tree(self.tree_queue)
-        self._style_tree(self.tree_logs)
+        bar = tk.Frame(body, bg=m.SURFACE)
+        bar.pack(fill='x', padx=12, pady=(10, 6))
+        self.auto_var = tk.BooleanVar(value=True)
+        self.auto_cb = tk.Checkbutton(bar, text='自动扫描（监控页刷新后自动扫描并剔除已消失计划）', variable=self.auto_var,
+                                      command=self._on_auto, font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE,
+                                      activebackground=m.SURFACE, selectcolor=m.SURFACE, highlightthickness=0, bd=0)
+        self.auto_cb.pack(side='left')
+        m._mini_btn(bar, '批量暂停', self.act_pause_batch, danger=True).pack(side='right', padx=(6, 0))
+        self.batch_rebuild_btn = m._mini_btn(bar, '批量重建', self.act_rebuild_batch)
+        self.batch_rebuild_btn.pack(side='right', padx=(6, 0))
+        m._mini_btn(bar, '取消勾选', self.act_uncheck_all).pack(side='right', padx=(6, 0))
+        m._mini_btn(bar, '全选', self.act_check_all).pack(side='right', padx=(6, 0))
 
-    def _style_ttk(self):
-        m = self.m
-        st = ttk.Style()
-        try:
-            st.theme_use('clam')
-        except Exception:
-            pass
-        try:
-            st.configure('Asst.TNotebook', background=m.BG, borderwidth=0, tabmargins=[0, 0, 0, 0])
-            st.configure('Asst.TNotebook.Tab', padding=[16, 8], font=(m.F_UI, 10), background=m.SURFACE2,
-                         foreground=m.MUTED, borderwidth=0, focuscolor=m.SURFACE2)
-            st.map('Asst.TNotebook.Tab',
-                   background=[('selected', m.SURFACE), ('active', m.BRAND_SOFT)],
-                   foreground=[('selected', m.BRAND_D), ('active', m.TEXT)],
-                   expand=[('selected', [1, 1, 1, 0])])
-        except Exception:
-            pass
-        try:
-            st.configure('Asst.Treeview', background=m.SURFACE, fieldbackground=m.SURFACE, foreground=m.TEXT,
-                         borderwidth=0, rowheight=34, font=(m.F_UI, 9))
-            st.configure('Asst.Treeview.Heading', background=m.BRAND_SOFT, foreground=m.BRAND_D,
-                         borderwidth=0, relief='flat', font=(m.F_UI, 9, 'bold'), padding=[4, 6])
-            st.map('Asst.Treeview', background=[('selected', m.SELECT_BG)], foreground=[('selected', m.TEXT)])
-            st.layout('Asst.Treeview', [('Asst.Treeview.treearea', {'sticky': 'nswe'})])
-        except Exception:
-            pass
-        try:
-            st.configure('Asst.Vertical.TScrollbar', background=m.SURFACE2, troughcolor=m.SURFACE,
-                         bordercolor=m.SURFACE, arrowcolor=m.MUTED, gripcount=0,
-                         lightcolor=m.SURFACE, darkcolor=m.SURFACE)
-            st.map('Asst.Vertical.TScrollbar', background=[('active', m.BRAND_SOFT)])
-        except Exception:
-            pass
-        try:
-            st.configure('Asst.TCombobox', fieldbackground='#F7FCFA', background=m.BRAND_SOFT,
-                         foreground=m.TEXT, arrowcolor=m.BRAND_D, bordercolor=m.LINE,
-                         lightcolor=m.LINE, darkcolor=m.LINE, padding=4)
-            st.map('Asst.TCombobox', fieldbackground=[('readonly', '#F7FCFA')],
-                   foreground=[('readonly', m.TEXT)], selectbackground=[('readonly', '#F7FCFA')],
-                   selectforeground=[('readonly', m.TEXT)])
-        except Exception:
-            pass
-
-    def _style_tree(self, tree):
-        m = self.m
-        try:
-            tree.tag_configure('dead', background='#FFECEC', foreground='#B8434B')
-            tree.tag_configure('slow', background='#FFF5E3', foreground='#A8661B')
-            tree.tag_configure('normal', background='#E4F6EE', foreground='#1F7A5A')
-            tree.tag_configure('pending', background='#E9F2FF', foreground='#3B6FA8')
-            tree.tag_configure('gray', background='#F4F8F6', foreground='#6B857D')
-            tree.tag_configure('prot', background='#FFF8E1', foreground='#7A5B00')
-            tree.tag_configure('fail', background='#FFECEC', foreground='#B8434B')
-            tree.tag_configure('ok', background='#E4F6EE', foreground='#1F7A5A')
-            tree.tag_configure('even', background='#FBFEFC')
-        except Exception:
-            pass
-
-    @staticmethod
-    def _tree(parent, cols, heads, widths, stretch_col=None, height=14):
-        tf = tk.Frame(parent, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
-        tf.pack(fill='both', expand=True, padx=12, pady=(0, 8))
-        tree = ttk.Treeview(tf, columns=cols, show='headings', selectmode='browse', height=height,
-                            style='Asst.Treeview')
+        cols = ('sel', 'st', 'name', 'mode', 'budget', 'goal', 'cost', 'mats', 'mat_detail', 'time')
+        heads = ('选', '状态', '计划名称', '投放类型', '预算', '出价/ROI', '消耗', '素材数', '素材明细', '更新时间')
+        widths = (36, 74, 130, 104, 54, 96, 56, 62, 236, 112)
+        tf = tk.Frame(body, bg=m.SURFACE)
+        tf.pack(fill='both', expand=True, padx=12, pady=(0, 6))
+        self.tree = ttk.Treeview(tf, columns=cols, show='headings', selectmode='browse', height=13, style='Asst.Treeview')
         for c, h, w in zip(cols, heads, widths):
-            tree.heading(c, text=h)
-            tree.column(c, width=w, minwidth=(28 if c == 'sel' else 40),
-                        anchor=('w' if c in ('name', 'acct', 'note', 'detail', 'task', 'mids', 'mats') else 'center'),
-                        stretch=(c == stretch_col))
-        sb = ttk.Scrollbar(tf, orient='vertical', command=tree.yview, style='Asst.Vertical.TScrollbar')
-        tree.configure(yscrollcommand=sb.set)
+            self.tree.heading(c, text=h)
+            self.tree.column(c, width=w, minwidth=(28 if c == 'sel' else 40),
+                             anchor=('w' if c in ('name', 'mat_detail') else 'center'),
+                             stretch=(c == 'mat_detail'))
+        sb = ttk.Scrollbar(tf, orient='vertical', command=self.tree.yview, style='Asst.Vertical.TScrollbar')
+        self.tree.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y')
-        tree.pack(side='left', fill='both', expand=True)
-        return tree
+        self.tree.pack(side='left', fill='both', expand=True)
+        self.tree.tag_configure('paused', background='#F1F6F4', foreground='#6B857D')
+        self.tree.tag_configure('prot', background='#FFF8E1', foreground='#7A5B00')
+        self.tree.tag_configure('slow', background='#FFF5E3', foreground='#A8661B')
+        self.tree.bind('<Button-1>', self._on_click)
+        self.tree.bind('<Button-3>', self._on_menu)
+        self.tree.bind('<<TreeviewSelect>>', self._on_select)
 
-    def _tab(self, title):
-        f = tk.Frame(self.nb, bg=SURFACE)
-        self.nb.add(f, text=title)
-        return f
+        det = tk.Frame(body, bg=m.SURFACE)
+        det.pack(fill='x', padx=12, pady=(0, 8))
+        tk.Label(det, text='计划素材明细（选中一条计划查看；右键可重建 / 重建并暂停 / 暂停）',
+                 font=(m.F_UI, 9, 'bold'), fg=m.BRAND_D, bg=m.SURFACE).pack(anchor='w')
+        dwrap = tk.Frame(det, bg=m.SURFACE, highlightbackground=m.LINE, highlightthickness=1)
+        dwrap.pack(fill='x', pady=(3, 0))
+        self.detail_txt = tk.Text(dwrap, height=4, font=(m.F_UI, 9), bg='#FBFEFC', fg=m.TEXT, relief='flat',
+                                  bd=0, highlightthickness=0, wrap='word', padx=8, pady=6, cursor='arrow')
+        dsb = ttk.Scrollbar(dwrap, orient='vertical', command=self.detail_txt.yview, style='Asst.Vertical.TScrollbar')
+        self.detail_txt.configure(yscrollcommand=dsb.set)
+        dsb.pack(side='right', fill='y')
+        self.detail_txt.pack(side='left', fill='both', expand=True)
+        self.detail_txt.configure(state='disabled')
 
-    def _build_monitor_tab(self):
-        m = self.m
-        f = self._tab(' 计划监控 ')
-        top = tk.Frame(f, bg=SURFACE)
-        top.pack(fill='x', padx=12, pady=(12, 6))
-        self.mon_cards = {}
-        for key, label in (('all', '全部'), ('dead', '停流'), ('slow', '变慢'), ('pending', '观察中'),
-                           ('normal', '正常'), ('budget', '预算跑完/暂停'), ('gone', '已暂停·消失'), ('other', '已忽略/已重建')):
-            lb = tk.Label(top, text=label, font=(m.F_UI, 9, 'bold'), fg=m.MUTED, bg=m.SURFACE2, padx=11, pady=5, cursor='hand2')
-            lb.pack(side='left', padx=(0, 6))
-            lb.bind('<Button-1>', lambda e, k=key: self.set_mon_filter(k))
-            self.mon_cards[key] = lb
-        tk.Label(top, text='显示', font=(m.F_UI, 8), fg=m.DIM, bg=m.SURFACE).pack(side='right', padx=(0, 4))
-        self.mon_scope_var = tk.StringVar(value='目标账号')
-        self.mon_scope_cb = ttk.Combobox(top, textvariable=self.mon_scope_var, state='readonly', width=9,
-                                         values=['目标账号', '全部账号'], font=(m.F_UI, 9), style='Asst.TCombobox')
-        self.mon_scope_cb.pack(side='right')
-        self.mon_scope_cb.bind('<<ComboboxSelected>>', self._on_mon_scope)
+        bar2 = tk.Frame(self, bg=m.BG)
+        bar2.pack(side='bottom', fill='x', padx=20, pady=(0, 8))
+        self.status_l = tk.Label(bar2, text='就绪', font=(m.F_UI, 9), fg=m.MUTED, bg=m.BG, anchor='w')
+        self.status_l.pack(side='left', fill='x', expand=True)
+        self.tip_l = tk.Label(bar2, text='', font=(m.F_UI, 8), fg=m.DIM, bg=m.BG, anchor='e')
+        self.tip_l.pack(side='right')
 
-        btns = tk.Frame(f, bg=SURFACE)
-        btns.pack(fill='x', padx=12, pady=(0, 6))
-        for text, cmd, kw in (
-                ('立即采样', self.act_sample, {'primary': True}),
-                ('全选当前', self.act_check_all, {}),
-                ('取消勾选', self.act_uncheck_all, {}),
-                ('重建所选', self.act_rebuild, {}),
-                ('删除所选', self.act_delete_plans, {'danger': True}),
-                ('标注动作', self.act_mark, {}),
-                ('忽略 / 恢复', self.act_mute, {}),
-                ('标记待删 / 取消', self.act_delplan, {}),
-                ('导出 CSV', self.act_export_csv, {}),
-                ('清空监控', self.act_clear_mon, {'danger': True})):
-            b = m._mini_btn(btns, text, cmd, **kw)
-            b.pack(side='left', padx=(0, 5))
-        cols = ('sel', 'st', 'name', 'acct', 'mode', 'speed', 'peak', 'delta', 'budget', 'bid', 'roi', 'remain', 'note')
-        heads = ('选', '状态', '计划名称', '账户/直播间', '投放类型', '流速 元/时', '峰速 元/时', '近N分涨', '预算', '出价', 'ROI', '剩余', '备注 / 动作后效果')
-        widths = (36, 62, 136, 108, 94, 96, 96, 74, 48, 42, 44, 92, 218)
-        self.tree_mon = self._tree(f, cols, heads, widths, stretch_col='note', height=15)
-        self.tree_mon.bind('<Button-1>', self._on_mon_click)
-        self.tree_mon.bind('<Button-3>', self._on_mon_menu)
-        self.tree_mon.bind('<Double-1>', self._on_mon_dbl)
-        self.mon_tip = tk.Label(f, text='', font=(m.F_UI, 8), fg=m.DIM, bg=m.SURFACE, anchor='w')
-        self.mon_tip.pack(fill='x', padx=12, pady=(0, 4))
-
-    def _build_records_tab(self):
-        m = self.m
-        f = self._tab(' 任务记录 ')
-        top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=12, pady=(12, 5))
-        tk.Label(top, text='搜索', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left')
-        self.rec_kw = tk.StringVar()
-        ent = tk.Entry(top, textvariable=self.rec_kw, font=(m.F_UI, 9), width=18, bg='#F7FCFA', fg=m.TEXT, relief='flat',
-                       highlightthickness=1, highlightbackground=m.LINE, highlightcolor=m.BRAND)
-        ent.pack(side='left', padx=(6, 8), ipady=4)
-        self.rec_kw.trace_add('write', lambda *a: self.refresh_records())
-        tk.Label(top, text='账号', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left')
-        self.rec_acct_var = tk.StringVar(value='全部账号')
-        self.rec_acct_cb = ttk.Combobox(top, textvariable=self.rec_acct_var, state='readonly', width=14,
-                                        font=(m.F_UI, 9), style='Asst.TCombobox')
-        self.rec_acct_cb.pack(side='left', padx=(6, 10))
-        self.rec_acct_cb.bind('<<ComboboxSelected>>', self._on_rec_acct)
-        m._mini_btn(top, '采集当前页', self.act_scan, primary=True).pack(side='left', padx=(0, 5))
-        m._mini_btn(top, '读取缺失素材ID', lambda: request_materials(self.app, self.m)).pack(side='left', padx=(0, 5))
-        m._mini_btn(top, '读取选中素材ID', self.act_read_sel).pack(side='left', padx=(0, 5))
-        m._mini_btn(top, '按素材ID勾选素材（页面）', self.act_check_mats).pack(side='left')
-        btns = tk.Frame(f, bg=m.SURFACE)
-        btns.pack(fill='x', padx=12, pady=(0, 6))
-        tk.Label(btns, text='选中记录 → 加入追投队列：', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left', padx=(0, 4))
-        m._mini_btn(btns, '控成本·ROI', lambda: self.act_add_queue('cost', 'roi')).pack(side='left', padx=(0, 5))
-        m._mini_btn(btns, '控成本·出价', lambda: self.act_add_queue('cost', 'bid')).pack(side='left', padx=(0, 5))
-        m._mini_btn(btns, '放量追投', lambda: self.act_add_queue('volume', '')).pack(side='left', padx=(0, 10))
-        m._mini_btn(btns, '保护 / 解除', self.act_protect).pack(side='left', padx=(0, 5))
-        m._mini_btn(btns, '删除记录', self.act_del_record, danger=True).pack(side='left')
-        cols = ('acct', 'name', 'pid', 'mats', 'budget', 'bid', 'roi', 'roi1h', 'status', 'prot')
-        heads = ('账户/直播间', '任务名称', '计划ID', '素材数/素材ID', '预算', '出价', 'ROI', '1hROI', '状态', '保护')
-        widths = (108, 194, 112, 214, 54, 48, 48, 56, 74, 58)
-        self.tree_rec = self._tree(f, cols, heads, widths, stretch_col='mats', height=15)
-
-    def _build_search_tab(self):
-        m = self.m
-        f = self._tab(' 素材搜索 ')
-        top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=12, pady=(12, 4))
-        tk.Label(top, text='素材ID', font=(m.F_UI, 10, 'bold'), fg=m.TEXT, bg=m.SURFACE).pack(side='left')
-        tk.Label(top, text='（多个可用空格 / 逗号 / 换行分隔）', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left', padx=(6, 0))
-        self.search_all = tk.BooleanVar(value=False)
-        tk.Checkbutton(top, text='交集（任务必须同时包含全部素材ID）', variable=self.search_all, font=(m.F_UI, 9),
-                       fg=m.MUTED, bg=m.SURFACE, activebackground=m.SURFACE, selectcolor=m.SURFACE,
-                       highlightthickness=0, bd=0).pack(side='left', padx=(12, 0))
-        tk.Label(top, text='账号', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE).pack(side='left', padx=(10, 0))
-        self.search_acct_var = tk.StringVar(value='全部账号')
-        self.search_acct_cb = ttk.Combobox(top, textvariable=self.search_acct_var, state='readonly', width=14,
-                                           font=(m.F_UI, 9), style='Asst.TCombobox')
-        self.search_acct_cb.pack(side='left', padx=(6, 0))
-        self.search_acct_cb.bind('<<ComboboxSelected>>', self._on_search_acct)
-        self.search_txt = tk.Text(f, height=4, font=(m.F_UI, 9), bg='#F7FCFA', fg=m.TEXT, relief='flat',
-                                  highlightbackground=m.LINE, highlightcolor=m.BRAND, highlightthickness=1, wrap='word')
-        self.search_txt.pack(fill='x', padx=12, pady=(6, 6))
-        row = tk.Frame(f, bg=m.SURFACE)
-        row.pack(fill='x', padx=12, pady=(0, 6))
-        m._mini_btn(row, '搜索', self.act_search, primary=True).pack(side='left', padx=(0, 5))
-        m._mini_btn(row, '清空', lambda: (self.search_txt.delete('1.0', 'end'), self.refresh_search())).pack(side='left')
-        self.search_info = tk.Label(row, text='', font=(m.F_UI, 9), fg=m.MUTED, bg=m.SURFACE)
-        self.search_info.pack(side='left', padx=(10, 0))
-        cols = ('mids', 'name', 'acct', 'budget', 'roi', 'bid', 'pid')
-        heads = ('命中素材ID', '任务名称', '账户/直播间', '预算', 'ROI目标', '出价', '计划ID')
-        widths = (224, 244, 130, 62, 62, 56, 134)
-        self.tree_search = self._tree(f, cols, heads, widths, stretch_col='name', height=14)
-
-    def _build_queue_tab(self):
-        m = self.m
-        f = self._tab(' 追投队列 ')
-        top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=12, pady=(12, 6))
-        m._mini_btn(top, '执行选中（勾素材 → 点追投 → 填数）', self.act_queue_run, primary=True).pack(side='left', padx=(0, 5))
-        m._mini_btn(top, '删除选中', self.act_queue_del).pack(side='left', padx=(0, 5))
-        m._mini_btn(top, '清空已完成/失败', self.act_queue_clear).pack(side='left')
-        cols = ('st', 'acct', 'name', 'mode', 'vals', 'task', 'time', 'note')
-        heads = ('状态', '账户/直播间', '来源任务', '方式', '填写数值', '新任务名', '时间', '结果说明')
-        widths = (82, 106, 140, 92, 166, 118, 108, 304)
-        self.tree_queue = self._tree(f, cols, heads, widths, stretch_col='note', height=15)
-
-    def _build_logs_tab(self):
-        m = self.m
-        f = self._tab(' 运行日志 ')
-        top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=12, pady=(12, 6))
-        m._mini_btn(top, '清空日志', self.act_clear_logs).pack(side='left')
-        cols = ('t', 'lv', 'title', 'detail')
-        heads = ('时间', '级别', '操作', '说明')
-        widths = (102, 50, 196, 560)
-        self.tree_logs = self._tree(f, cols, heads, widths, stretch_col='detail', height=16)
-
-    def _build_settings_tab(self):
-        m = self.m
-        f = self._tab(' 设置 ')
-        top = tk.Frame(f, bg=m.SURFACE)
-        top.pack(fill='x', padx=12, pady=(12, 2))
-        tk.Label(top, text='计划监控（流速监控）规则', font=(m.F_UI, 11, 'bold'), fg=m.TEXT, bg=m.SURFACE).pack(side='left')
-        grid = tk.Frame(f, bg=m.SURFACE)
-        grid.pack(anchor='w', padx=12, pady=(8, 2))
-        self.set_vars = {}
-        fields = [
-            ('intervalSec', '采样/刷新联动间隔（秒，默认300=5分钟）'), ('windowMin', '统计窗口（分钟，2~30）'),
-            ('slowRatio', '变慢阈值：当前流速低于自身峰速的比例（0.05~0.95）'), ('deadMin', '停流判定：近多少分钟消耗没涨（3~60）'),
-            ('graceMin', '新计划宽限（分钟，0~180）'), ('keepMin', '每计划采样数据保留（分钟，30~720）'),
-            ('cooldownMin', '告警冷却（分钟，0~720）'), ('recoverRatio', '恢复比例：异常后回到峰速的多少算恢复（0.1~1）'),
-            ('minPeak', '低量门槛：峰速低于此值（元/时）只判停流不判变慢（0~500）'),
-        ]
-        for idx, (key, label) in enumerate(fields):
-            half = 5
-            r = idx if idx < half else idx - half
-            cb = 0 if idx < half else 2
-            tk.Label(grid, text=label, font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE).grid(row=r, column=cb, sticky='w', pady=2, padx=(0 if cb == 0 else 16, 0))
-            var = tk.StringVar()
-            tk.Entry(grid, textvariable=var, font=(m.F_UI, 9), width=10, bg='#F7FCFA', fg=m.TEXT, relief='flat',
-                     highlightthickness=1, highlightbackground=m.LINE, highlightcolor=m.BRAND).grid(row=r, column=cb + 1, sticky='w', padx=(8, 0), ipady=2)
-            self.set_vars[key] = var
-        chk = tk.Frame(f, bg=m.SURFACE)
-        chk.pack(anchor='w', padx=12, pady=(4, 2))
-        self.sv_enabled = tk.BooleanVar(value=True)
-        self.sv_autoread = tk.BooleanVar(value=True)
-        self.sv_uncheck = tk.BooleanVar(value=True)
-        for var, text in ((self.sv_enabled, '启用计划监控（按采样间隔在目标账号勾选的监控网页后台只读采样）'),
-                          (self.sv_autoread, '采集当前页后自动逐行悬停素材列读取素材ID'),
-                          (self.sv_uncheck, '按素材ID勾选素材时取消非目标已勾选素材')):
-            tk.Checkbutton(chk, text=text, variable=var, font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE,
-                           activebackground=m.SURFACE, selectcolor=m.SURFACE, highlightthickness=0, bd=0).pack(anchor='w', pady=1)
-        row = tk.Frame(f, bg=m.SURFACE)
-        row.pack(anchor='w', padx=12, pady=(2, 2))
-        tk.Label(row, text='追投新任务名模板（可用 {plan} {date} {time} {mode}；默认 {plan} = 与来源任务同名）',
-                 font=(m.F_UI, 9), fg=m.TEXT, bg=m.SURFACE).pack(side='left')
-        self.sv_tpl = tk.StringVar(value='{plan}')
-        tk.Entry(row, textvariable=self.sv_tpl, font=(m.F_UI, 9), width=24, bg='#F7FCFA', fg=m.TEXT, relief='flat',
-                 highlightthickness=1, highlightbackground=m.LINE, highlightcolor=m.BRAND).pack(side='left', padx=(8, 0), ipady=2)
-        brow = tk.Frame(f, bg=m.SURFACE)
-        brow.pack(anchor='w', padx=12, pady=(2, 6))
-        m._mini_btn(brow, '保存设置', self.act_save_settings, primary=True).pack(side='left')
-        # 说明 / 关于：统一放在设置页底部（其他页只保留操作与状态）
-        hh = tk.Frame(f, bg=m.SURFACE)
-        hh.pack(fill='x', padx=12, pady=(2, 2))
-        tk.Label(hh, text='使用说明（关于 / 操作步骤 / 常见问题）', font=(m.F_UI, 10, 'bold'), fg=m.BRAND_D, bg=m.SURFACE).pack(side='left')
-        hwrap = tk.Frame(f, bg=m.SURFACE, highlightbackground=m.LINE, highlightthickness=1)
-        hwrap.pack(fill='both', expand=True, padx=12, pady=(2, 8))
-        self.help_txt = tk.Text(hwrap, height=9, font=(m.F_UI, 9), bg='#FBFEFC', fg=m.TEXT, relief='flat', bd=0,
-                                highlightthickness=0, wrap='word', padx=10, pady=8, spacing1=1, spacing3=1, cursor='arrow')
-        hsb = ttk.Scrollbar(hwrap, orient='vertical', command=self.help_txt.yview, style='Asst.Vertical.TScrollbar')
-        self.help_txt.configure(yscrollcommand=hsb.set)
-        hsb.pack(side='right', fill='y')
-        self.help_txt.pack(side='left', fill='both', expand=True)
-        self.help_txt.insert('1.0', HELP_TEXT)
-        self.help_txt.configure(state='disabled')
-
-    # ── 刷新界面 ──
     def set_status(self, text, warn=False):
         try:
-            self.status_l.configure(text=str(text or '')[:220], fg=(self.m.ACCENT_D if warn else self.m.BRAND_D))
+            self.status_l.configure(text=str(text or '')[:200], fg=(self.m.ACCENT_D if warn else self.m.BRAND_D))
         except Exception:
             pass
 
+    # ── 刷新 ──
     def refresh_all(self):
-        self.refresh_browsers()
-        self.fill_settings()
-        self.refresh_monitor()
-        self.refresh_records()
-        self.refresh_search()
-        self.refresh_queue()
-        self.refresh_logs()
+        self.refresh_info()
+        self.refresh_plans()
 
-    def refresh_browsers(self):
+    def refresh_info(self):
         m = self.m
         try:
-            accs = accounts(m)
-            self._acct_list = accs
-            self._bids = [a['key'] for a in accs]
-            vals = []
-            for a in accs:
-                u = a.get('bound_url') or a.get('monitor_url') or ''
-                us = re.sub(r'^https?://', '', u)[:70] if u else '未绑定网址'
-                tail = (' · 绑定 ' + us) if a.get('has_bind') else (' · ' + us)
-                vals.append('%s · %s%s' % (a['label'], '在线' if a['online'] else '离线', tail))
-            self.brow_cb['values'] = vals
-            keys = [a['key'] for a in accs]
-            tgt = target_account(m)
-            if tgt and tgt['key'] in keys:
-                self.brow_cb.current(keys.index(tgt['key']))
-            elif vals:
-                self.brow_cb.current(0)
-            else:
-                self.brow_var.set('（没有已保存的直播间）')
-            self._fill_acct_combos()
+            with m.lock:
+                mon = (m.store.get('monitors') or {}).get(self.mon_key)
+                if not isinstance(mon, dict):
+                    self.room_var.set('直播间不存在')
+                    self.info_var.set('该直播间已删除')
+                    return
+                label = m.mon_display(mon); auto = m.mon_auto_name(mon)
+                bts = m.effective_bound_tabs(mon)
+                bid = str(mon.get('browser_id') or '')
+                lay = ((m.store.get('tab_layout') or {}).get(bid) or {}).get('tabs') or []
+                tno = {int(t.get('id') or 0): int(t.get('tab_no') or 0) for t in lay}
+                if int(mon.get('tab_no') or 0) and int(mon.get('primary_tab_id') or 0) not in tno:
+                    tno[int(mon.get('primary_tab_id') or 0)] = int(mon.get('tab_no') or 0)
+                room = _room_state(_st(m), self.mon_key)
+                auto_scan = bool(room.get('autoScan', True))
+            self.room_var.set(label)
+            self.title('追投助手 · %s' % label)
+            parts = []
+            ctrl = [b for b in bts if b.get('kind') == 'monitor']
+            mats = [b for b in bts if b.get('kind') == 'material']
+            others = [b for b in bts if b.get('kind') not in ('monitor', 'material')]
+            def _fmt(lst, ktxt):
+                out = []
+                for b in lst[:4]:
+                    tn = tno.get(int(b.get('tab_id') or 0), 0)
+                    out.append(('#%d' % tn) if tn else (ktxt or '已绑定'))
+                return '、'.join(out) if out else '（未绑定）'
+            parts.append('调控页：' + (_fmt(ctrl, '调控页') if ctrl else '未绑定 —— 请在主页卡片「设置」里绑定调控页标签'))
+            parts.append('素材页：' + (_fmt(mats, '素材页') if mats else '未绑定 —— 重建前请在主页卡片「设置」里绑定素材页'))
+            if others:
+                parts.append('其他绑定页：%d 个' % len(others))
+            info = '自动识别：%s ｜ ' % (auto or '—') + ' ｜ '.join(parts) + ' ｜ 未绑定标签页受保护（不刷新、不采集、不改动）'
+            self.info_var.set(info)
+            if not self.auto_var.get() and auto_scan:
+                self.auto_var.set(True)
+            elif self.auto_var.get() and not auto_scan:
+                self.auto_var.set(False)
         except Exception:
             pass
 
-    def _acct_options(self):
-        opts = [('', '全部账号')]
-        seen = {}
-        for a in self._acct_list:
-            lb = a['label']
-            if lb in seen:
-                lb = '%s·%s' % (lb, a['profile'][-6:])
-            seen[a['label']] = 1
-            opts.append((a['acct'], lb))
-        return opts
-
-    def _fill_acct_combos(self):
-        opts = self._acct_options()
-        keys = [k for k, _ in opts]
-        labels = [lb for _, lb in opts]
-        for attr, cur_attr, var in (('rec_acct_cb', 'rec_acct', self.rec_acct_var),
-                                    ('search_acct_cb', 'search_acct', self.search_acct_var)):
-            cb = getattr(self, attr, None)
-            if cb is None:
-                continue
-            cur = getattr(self, cur_attr, '')
-            if cur not in keys:
-                cur = ''
-                setattr(self, cur_attr, '')
-            try:
-                cb['values'] = labels
-                cb.current(keys.index(cur))
-                var.set(labels[keys.index(cur)])
-            except Exception:
-                pass
-
-    def _on_brow(self, _e=None):
-        idx = self.brow_cb.current()
-        accs = self._acct_list or []
-        if not (0 <= idx < len(accs)):
-            return
-        acc = accs[idx]
-        with self.m.lock:
-            st = _st(self.m)
-            st['settings']['target_monitor_key'] = acc['key']
-            st['settings']['target_acct'] = acc['acct']
-            st['settings']['target_browser_id'] = acc['bid']
-        try:
-            self.m.save_snapshot()
-        except Exception:
-            pass
-        self.set_status('目标账号已切换：%s（计划采样 / 采集 / 执行都使用该账号在直播间设置里勾选的网页）' % acc['label'])
-        self.refresh_monitor()
-        self.refresh_records()
-        self.refresh_search()
-        self.refresh_queue()
-
-    def _on_mon_scope(self, _e=None):
-        self.mon_scope = 'all' if self.mon_scope_var.get() == '全部账号' else 'target'
-        self.refresh_monitor()
-
-    def _on_rec_acct(self, _e=None):
-        opts = self._acct_options()
-        idx = self.rec_acct_cb.current()
-        self.rec_acct = opts[idx][0] if 0 <= idx < len(opts) else ''
-        self.refresh_records()
-
-    def _on_search_acct(self, _e=None):
-        opts = self._acct_options()
-        idx = self.search_acct_cb.current()
-        self.search_acct = opts[idx][0] if 0 <= idx < len(opts) else ''
-        self.refresh_search()
-
-    @staticmethod
-    def _mode_text(p):
-        try:
-            mode, opt = plan_rebuild_kind(p)
-        except Exception:
-            mode, opt = 'cost', 'roi'
-        if mode == 'volume':
-            return '放量'
-        return '控成本ROI' if opt == 'roi' else '控成本出价'
-
-    def _plan_in_target(self, p, tgt):
-        if not tgt:
-            return False
-        if str(p.get('browserId') or '') != str(tgt.get('bid') or ''):
-            return False
-        if p.get('monitorKey') and p.get('monitorKey') == tgt.get('key'):
-            return True
-        ak = str(p.get('accountKey') or '')
-        if ak == str(tgt.get('acct') or ''):
-            return True
-        aa = str(tgt.get('aavid') or '')
-        return bool(aa and ak in ('id:' + aa, 'a:' + aa))
-
-    def refresh_monitor(self):
+    def refresh_plans(self):
         m = self.m
         try:
-            now = _now_ms()
             with m.lock:
                 st = _st(m)
-                cfg = mon_config(st['settings']['monitor'])
-                plans_all = [dict(p) for p in st['monitor']['plans'].values()]
-                last_sample = int(st.get('lastSampleAt') or 0)
-                last_err = st.get('lastSampleErr') or ''
-                enabled = bool(cfg.get('enabled', True))
-            tgt = target_account(m)
-            self._mon_checked &= set(p.get('k') for p in plans_all)
-            plans = plans_all
-            if self.mon_scope == 'target':
-                plans = [p for p in plans_all if self._plan_in_target(p, tgt)]
-            groups = {}
-            counts = {'all': len(plans), 'dead': 0, 'slow': 0, 'pending': 0, 'normal': 0, 'budget': 0, 'gone': 0, 'other': 0}
-            for p in plans:
-                if p.get('muted') or p.get('replacedBy'):
-                    g = 'other'
-                elif p.get('gone'):
-                    g = 'gone'
-                else:
-                    s = p.get('st') or 'pending'
-                    g = s if s in ('dead', 'slow', 'pending', 'normal') else 'budget'
-                groups[p.get('k')] = g
-                counts[g] = counts.get(g, 0) + 1
-            labels = {'all': '全部', 'dead': '停流', 'slow': '变慢', 'pending': '观察中', 'normal': '正常',
-                      'budget': '预算跑完/暂停', 'gone': '已暂停·消失', 'other': '已忽略/已重建'}
-            for k, lb in self.mon_cards.items():
-                cur = (self.mon_filter == k)
-                lb.configure(text='%s %d' % (labels.get(k, k), counts.get(k, 0)),
-                             bg=(m.BRAND if cur else m.SURFACE2), fg=('#FFFFFF' if cur else m.MUTED))
-            flt = self.mon_filter or 'all'
-            rows = []
-            for p in plans:
-                if flt == 'all':
-                    pass
-                elif flt == 'other':
-                    if groups.get(p.get('k')) != 'other':
-                        continue
-                elif groups.get(p.get('k')) != flt:
-                    continue
-                rows.append(p)
-
-            def _rk(p):
-                if p.get('muted') or p.get('replacedBy'):
-                    return 9
-                if p.get('gone'):
-                    return 8
-                return mon_rank(p.get('st'))
-            rows.sort(key=lambda p: (_rk(p), -(p.get('goneAt') if p.get('gone') else (p.get('lastAt') or 0))))
-            tree = self.tree_mon
+                room = _room_state(st, self.mon_key)
+                plans = [json.loads(json.dumps(p, ensure_ascii=False)) for p in (room.get('plans') or {}).values()]
+                last = int(room.get('lastScanAt') or 0)
+                err = str(room.get('lastScanErr') or '')
+                removed = list(room.get('lastRemoved') or [])
+                jobs = [dict(j) for j in (st.get('jobs') or []) if j.get('monKey') == self.mon_key]
+            self._plans_cache = {p.get('k'): p for p in plans}
+            self._checked &= set(self._plans_cache.keys())
+            tree = self.tree
             sel = tree.selection()
             keep = sel[0] if sel else None
             tree.delete(*tree.get_children())
-            self._mon_map = {}
-            self._mon_shown = []
-            for i, p in enumerate(rows):
-                iid = 'm%d' % i
+            self._row_map = {}
+            for i, p in enumerate(plans):
+                iid = 'p%d' % i
                 k = p.get('k')
-                self._mon_map[iid] = k
-                self._mon_shown.append(k)
-                note = p.get('note') or ''
-                marks = p.get('marks') or []
-                if marks:
-                    latest = marks[-1]
-                    oc = mon_mark_outcome(p.get('pts') or [], latest, cfg, now)
-                    note = (note + ' ｜ 最近动作：' + latest.get('text', '') + ' → ' + oc.get('text', ''))[:300]
-                prefix = ''
-                if p.get('muted'):
-                    prefix += '【已忽略】'
-                if p.get('replacedBy'):
-                    prefix += '【已重建→新计划】'
+                self._row_map[iid] = k
+                paused = bool(p.get('pausedByUser')) or p.get('statusKind') == 'paused' or ('暂停' in str(p.get('statusText') or ''))
+                ended = p.get('statusKind') == 'ended' or ('结束' in str(p.get('statusText') or ''))
+                review = p.get('statusKind') == 'review' or ('审核' in str(p.get('statusText') or ''))
+                if paused:
+                    st_txt = '已暂停'
+                elif ended:
+                    st_txt = '已结束'
+                elif review:
+                    st_txt = '审核中'
+                elif str(p.get('statusText') or ''):
+                    st_txt = str(p.get('statusText'))[:8]
+                else:
+                    st_txt = '—'
+                jb = _job_active_for(jobs, k)
+                if jb is not None:
+                    act = jb.get('action') or ''
+                    if jb.get('status') == 'running':
+                        st_txt = '暂停中…' if (act == 'pause' or jb.get('stage') == 'pause') else '重建中…'
+                    else:
+                        st_txt = '待暂停' if (act == 'pause' or jb.get('stage') == 'pause') else '待重建'
+                mode, opt = _plan_scan_kind(p)
+                if mode == 'volume':
+                    mode_txt = '放量'
+                else:
+                    mode_txt = '控成本ROI' if opt == 'roi' else '控成本出价'
+                goal = ''
+                if mode == 'volume':
+                    _dt = str(p.get('durationText') or '').strip()
+                    _tok = _dt.split(' ')[0] if _dt else ''
+                    goal = ('时长 %s' % _tok) if _tok else '-'
+                elif opt == 'roi':
+                    rv = p.get('roi') if p.get('roi') is not None else p.get('roi1h')
+                    goal = ('ROI %g' % rv) if rv is not None else 'ROI -'
+                else:
+                    goal = ('出价 %g' % p.get('bid')) if p.get('bid') is not None else '出价 -'
+                items = p.get('materials') or []
+                ids = p.get('materialIds') or []
+                if items:
+                    bits = []
+                    for it in items[:12]:
+                        nm = str(it.get('name') or '').strip()
+                        mid = str(it.get('id') or '')
+                        bits.append((nm[:16] + ' · ' + mid[-8:]) if nm else ('ID ' + mid))
+                    if len(items) > 12:
+                        bits.append('…共%d个' % len(items))
+                    mat_detail = '；'.join(bits)
+                elif ids:
+                    mat_detail = ('ID：' + '，'.join(ids[:8])) + ((' …共%d个' % len(ids)) if len(ids) > 8 else '')
+                elif p.get('materialError'):
+                    mat_detail = '未读到素材：' + str(p.get('materialError'))[:60]
+                else:
+                    mat_detail = '-'
+                mc = p.get('materialCount') or len(ids) or len(items) or 0
+                vals = ('☑' if k in self._checked else '☐', st_txt[:6], p.get('name') or p.get('planId') or '',
+                        mode_txt, (('%g' % p.get('budget')) if p.get('budget') is not None else '-'), goal,
+                        (('%.2f' % p.get('cost')) if p.get('cost') is not None else '-'), str(mc),
+                        mat_detail, _fmt_time(p.get('updatedAt'), True))
+                if paused or ended:
+                    tag = 'paused'
+                elif jb is not None:
+                    tag = 'slow'
                 elif p.get('rebuiltAt'):
-                    prefix += '【已标记重建】'
-                if p.get('gone'):
-                    prefix += '【已消失·已暂停】'
-                if p.get('delPlan'):
-                    prefix += '【待删】'
-                roi_v = p.get('lastRoi') if p.get('lastRoi') is not None else p.get('lastRoi1h')
-                rm = monitorRemainMin(_numf(p.get('budget'), 0), _numf(p.get('lastCost'), 0), _numf(p.get('speed'), 0))
-                vals = (
-                    ('☑' if k in self._mon_checked else '☐'),
-                    ('已暂停(消失)' if p.get('gone') else mon_status_label(p.get('st'))),
-                    p.get('name') or p.get('id') or '',
-                    p.get('accountName') or '',
-                    self._mode_text(p),
-                    mon_speed_text(p.get('speed')),
-                    mon_speed_text(p.get('peak')),
-                    ('%.2f' % _numf(p.get('lastDelta'), 0)),
-                    ('%g' % _numf(p.get('budget'), 0)) if _numf(p.get('budget'), 0) > 0 else '-',
-                    ('%g' % p['lastBid']) if p.get('lastBid') is not None else '-',
-                    ('%g' % roi_v) if roi_v is not None else '-',
-                    _compact_remain(rm),
-                    prefix + note,
-                )
-                g = groups.get(k) or 'pending'
-                tag = g if g in ('dead', 'slow', 'pending', 'normal') else 'gray'
-                tree.insert('', 'end', iid=iid, values=vals, tags=(tag,))
-            if keep and keep in self._mon_map:
+                    tag = 'prot'
+                else:
+                    tag = ''
+                tree.insert('', 'end', iid=iid, values=vals, tags=((tag,) if tag else ()))
+            if keep and tree.exists(keep):
                 try:
                     tree.selection_set(keep)
                 except Exception:
                     pass
-            tip = ('%s · %ds联动 · %d分窗口 · 慢线%d%% · 停流%d分 · 门槛%g元/时'
-                   % ('监控已启用' if enabled else '监控已关闭', cfg['intervalSec'], cfg['windowMin'],
-                      _js_round(cfg['slowRatio'] * 100), cfg['deadMin'], cfg['minPeak']))
-            if last_sample:
-                tip += ' · 上次采样 ' + _fmt_time(last_sample)
-            if last_err:
-                tip += ' · 上次失败：' + last_err[:40]
-            self.mon_tip.configure(text=tip)
+            self._sel_key = self._row_map.get(keep or '') or ''
+            self._show_detail(self._sel_key)
+            tip = ('上次扫描 %s' % _fmt_time(last, True)) if last else '尚未扫描'
+            if err:
+                tip += ' · 上次失败：' + err[:36]
+            if removed:
+                tip += ' · 上次剔除 %d 条已消失' % len(removed)
+            active_n = len([j for j in jobs if j.get('status') in ('queued', 'running')])
+            if active_n:
+                tip += ' · 队列中 %d 条' % active_n
+            self.tip_l.configure(text=tip)
+            self.batch_rebuild_btn.configure(text='批量重建 (%d)' % len(self._checked))
         except Exception:
             try:
-                self.m.write_crash_log('assistant refresh_monitor:\n' + traceback.format_exc())
+                self.m.write_crash_log('assistant1160 refresh_plans:\n' + traceback.format_exc())
             except Exception:
                 pass
 
-    def set_mon_filter(self, key):
-        self.mon_filter = key
-        self.refresh_monitor()
+    def _show_detail(self, key):
+        try:
+            p = self._plans_cache.get(key) if key else None
+            self.detail_txt.configure(state='normal')
+            self.detail_txt.delete('1.0', 'end')
+            if not p:
+                self.detail_txt.insert('1.0', '选中上方一条计划查看它的详细素材；右键计划可「重建该计划 / 重建并暂停 / 暂停该计划」。')
+            else:
+                mode, opt = _plan_scan_kind(p)
+                kind = '放量' if mode == 'volume' else ('控成本ROI' if opt == 'roi' else '控成本出价')
+                head = '计划：%s ｜ 类型：%s ｜ 预算：%s ｜ %s ｜ 状态：%s ｜ 素材 %d 个' % (
+                    p.get('name') or '', kind,
+                    ('%g' % p.get('budget')) if p.get('budget') is not None else '-',
+                    ('ROI %g' % (p.get('roi') if p.get('roi') is not None else p.get('roi1h'))) if (mode == 'cost' and opt == 'roi') else
+                    (('出价 %g' % p.get('bid')) if p.get('bid') is not None else ('时长 ' + str(p.get('durationText') or '-'))),
+                    p.get('statusText') or ('已暂停' if p.get('pausedByUser') else '—'),
+                    len(p.get('materialIds') or []) or len(p.get('materials') or []))
+                lines = [head]
+                items = p.get('materials') or []
+                ids = p.get('materialIds') or []
+                if items:
+                    for i, it in enumerate(items[:60]):
+                        nm = str(it.get('name') or '').strip()
+                        lines.append('%d. %s%s' % (i + 1, nm or '（无名称）', '  ID: ' + str(it.get('id') or '')))
+                elif ids:
+                    lines.append('素材ID：' + '，'.join(ids[:60]))
+                else:
+                    lines.append('（未读到素材明细：' + str(p.get('materialError') or '请点「一键扫描（含素材明细）」') + '）')
+                if p.get('lastMsg'):
+                    lines.append('最近操作：' + str(p.get('lastMsg')))
+                self.detail_txt.insert('1.0', '\n'.join(lines))
+            self.detail_txt.configure(state='disabled')
+        except Exception:
+            pass
 
-    # ── 勾选 / 右键菜单 ──
-    def _on_mon_click(self, e):
-        tree = self.tree_mon
+    # ── 勾选 / 右键 ──
+    def _on_click(self, e):
+        tree = self.tree
         try:
             if tree.identify_region(e.x, e.y) not in ('cell', 'tree'):
                 return None
             if tree.identify_column(e.x) != '#1':
                 return None
             iid = tree.identify_row(e.y)
-            k = self._mon_map.get(iid) if iid else None
+            k = self._row_map.get(iid) if iid else None
             if not k:
                 return None
-            if k in self._mon_checked:
-                self._mon_checked.discard(k)
+            if k in self._checked:
+                self._checked.discard(k)
             else:
-                self._mon_checked.add(k)
+                self._checked.add(k)
             vals = list(tree.item(iid, 'values'))
             if vals:
-                vals[0] = '☑' if k in self._mon_checked else '☐'
+                vals[0] = '☑' if k in self._checked else '☐'
                 tree.item(iid, values=vals)
+            self.batch_rebuild_btn.configure(text='批量重建 (%d)' % len(self._checked))
             return 'break'
         except Exception:
             return None
 
-    def _on_mon_dbl(self, e):
+    def _on_select(self, _e=None):
         try:
-            if self.tree_mon.identify_column(e.x) == '#1':
-                return 'break'
+            sel = self.tree.selection()
+            self._sel_key = self._row_map.get(sel[0]) if sel else ''
+            self._show_detail(self._sel_key)
         except Exception:
             pass
-        self.act_mark()
 
-    def _target_plan_keys(self, click_key=None):
-        valid = set(self._mon_shown)
-        with self.m.lock:
-            valid |= set((_st(self.m)['monitor']['plans'] or {}).keys())
-        checked = [k for k in self._mon_shown if k in self._mon_checked and k in valid]
-        checked += [k for k in self._mon_checked if k not in self._mon_shown and k in valid]
+    def _ordered_checked(self):
+        order = []
+        for k in self._row_map.values():
+            if k in self._checked and k in self._plans_cache and k not in order:
+                order.append(k)
+        for k in self._plans_cache:
+            if k in self._checked and k not in order:
+                order.append(k)
+        return order
+
+    def _target_keys(self, click_key=None):
         if click_key:
-            if click_key in self._mon_checked:
-                return (checked or [click_key])
+            if click_key in self._checked:
+                return self._ordered_checked()
             return [click_key]
-        return checked
+        return self._ordered_checked()
 
-    def _on_mon_menu(self, e):
-        tree = self.tree_mon
+    def _on_menu(self, e):
+        tree = self.tree
         iid = tree.identify_row(e.y)
         if not iid:
             return
@@ -2738,18 +2964,22 @@ class AssistantCenterWindow(tk.Toplevel):
             tree.selection_set(iid)
         except Exception:
             pass
-        k = self._mon_map.get(iid)
-        keys = self._target_plan_keys(k)
+        k = self._row_map.get(iid)
+        keys = self._target_keys(k)
         if not keys:
             return
         m = self.m
         menu = tk.Menu(self, tearoff=0, bg='#FFFFFF', fg=m.TEXT, activebackground=m.BRAND_SOFT,
                        activeforeground=m.TEXT, font=(m.F_UI, 9), bd=0, relief='flat')
-        menu.add_command(label='重建所选计划（按原类型同名同值 → 追投队列）  [%d]' % len(keys),
-                         command=lambda ks=keys: self.act_rebuild(ks))
+        menu.add_command(label='重建该计划（原素材 + 原类型 + 原名同值 → 自动提交）  [%d]' % len(keys),
+                         command=lambda ks=keys: self.act_rebuild(ks, False))
+        menu.add_command(label='重建并暂停原计划（先重建提交，再在页面暂停原计划）  [%d]' % len(keys),
+                         command=lambda ks=keys: self.act_rebuild(ks, True))
         menu.add_separator()
-        menu.add_command(label='删除所选计划（仅从监控列表移除）  [%d]' % len(keys),
-                         command=lambda ks=keys: self.act_delete_plans(ks))
+        menu.add_command(label='暂停该计划（在调控页点击暂停，不重建）  [%d]' % len(keys),
+                         command=lambda ks=keys: self.act_pause(ks))
+        menu.add_separator()
+        menu.add_command(label='查看素材明细', command=lambda kk=k: self._show_detail(kk))
         try:
             menu.tk_popup(e.x_root, e.y_root)
         finally:
@@ -2759,494 +2989,133 @@ class AssistantCenterWindow(tk.Toplevel):
                 pass
 
     def act_check_all(self):
-        for k in self._mon_shown:
-            self._mon_checked.add(k)
-        self.refresh_monitor()
-        self.set_status('已勾选当前列表 %d 条计划；右键可批量重建 / 删除' % len(self._mon_shown))
+        self._checked = set(self._plans_cache.keys())
+        self.refresh_plans()
+        self.set_status('已勾选全部 %d 条计划；可点「批量重建 / 批量暂停」，或右键单条操作' % len(self._checked))
 
     def act_uncheck_all(self):
-        self._mon_checked.clear()
-        self.refresh_monitor()
-        self.set_status('已取消全部勾选')
+        self._checked.clear()
+        self.refresh_plans()
+        self.set_status('已取消勾选')
 
-    def refresh_records(self):
-        m = self.m
-        try:
-            kw = str(self.rec_kw.get() or '').strip().lower()
-            with m.lock:
-                st = _st(m)
-                recs = [dict(st['records'][rid]) for rid in reversed(st['order']) if rid in st['records']]
-            tree = self.tree_rec
-            sel = tree.selection()
-            keep = sel[0] if sel else None
-            tree.delete(*tree.get_children())
-            for rec in recs:
-                if self.rec_acct and str(rec.get('accountKey') or '') != self.rec_acct:
-                    continue
-                mats = rec.get('materialIds') or []
-                hay = ' '.join([str(rec.get('name') or ''), str(rec.get('planId') or ''), str(rec.get('accountName') or ''),
-                                ' '.join(mats)]).lower()
-                if kw and kw not in hay:
-                    continue
-                f = rec.get('fields') or {}
-                if mats:
-                    mtxt = '%d 个：%s' % (len(mats), '，'.join(mats[:2]) + ('…' if len(mats) > 2 else ''))
-                elif rec.get('materialCount'):
-                    mtxt = '%d 个（未读到素材ID，可点「读取素材ID」）' % rec.get('materialCount')
-                else:
-                    mtxt = '-'
-                vals = (rec.get('accountName') or '', rec.get('name') or '', rec.get('planId') or '-', mtxt,
-                        clean_number(f.get('budget')) or '-', clean_number(f.get('bid')) or '-',
-                        clean_number(f.get('roi')) or '-', clean_number(f.get('roi1h')) or '-',
-                        str(f.get('status') or '-')[:12], '已保护' if rec.get('protected') else '—')
-                tag = ('prot',) if rec.get('protected') else ()
-                rid = str(rec.get('id'))
-                if rid in tree.get_children():
-                    rid = rid + ' '
-                tree.insert('', 'end', iid=rid, values=vals, tags=tag)
-            if keep and tree.exists(keep):
-                try:
-                    tree.selection_set(keep)
-                except Exception:
-                    pass
-        except Exception:
-            try:
-                self.m.write_crash_log('assistant refresh_records:\n' + traceback.format_exc())
-            except Exception:
-                pass
-
-    def _sel_rec_id(self):
-        sel = self.tree_rec.selection()
-        if not sel:
-            return None
-        rid = str(sel[0])
-        with self.m.lock:
-            st = _st(self.m)
-            if rid in st['records']:
-                return rid
-            if rid.rstrip() in st['records']:
-                return rid.rstrip()
-        return None
-
-    def refresh_search(self):
-        try:
-            txt = self.search_txt.get('1.0', 'end')
-            ids = [x for x in re.split(r'[\s,，;；]+', txt or '') if x.strip()]
-            tree = self.tree_search
-            tree.delete(*tree.get_children())
-            if not ids:
-                self.search_info.configure(text='')
-                return
-            with self.m.lock:
-                st = _st(self.m)
-                res = search_records(st, ids, 'all' if self.search_all.get() else 'any', account=self.search_acct)
-            for i, item in enumerate(res):
-                rec = item['record']
-                f = rec.get('fields') or {}
-                vals = ('，'.join(item['matched'])[:120], rec.get('name') or '', rec.get('accountName') or '',
-                        clean_number(f.get('budget')) or '-', clean_number(f.get('roi')) or clean_number(f.get('roi1h')) or '-',
-                        clean_number(f.get('bid')) or '-', rec.get('planId') or '-')
-                tree.insert('', 'end', iid='s%d' % i, values=vals)
-            self.search_info.configure(text='命中 %d 条任务（输入 %d 个素材ID，%s%s）' % (
-                len(res), len(ids), '交集' if self.search_all.get() else '任一命中',
-                ('，账号：' + self.search_acct_var.get()) if self.search_acct else ''))
-        except Exception:
-            pass
-
-    def act_search(self):
-        self.refresh_search()
-
-    def refresh_queue(self):
+    def _on_auto(self):
         try:
             with self.m.lock:
-                st = _st(self.m)
-                qs = [dict(q) for q in st['queue']]
-            tree = self.tree_queue
-            sel = tree.selection()
-            keep = sel[0] if sel else None
-            tree.delete(*tree.get_children())
-            st_label = {'pending': '待执行', 'filling': '执行中…', 'filled': '已填写', 'failed': '失败'}
-            for q in reversed(qs):
-                qid = str(q.get('qid'))
-                mode = q.get('mode') or 'cost'
-                if mode == 'volume':
-                    mtxt = '放量追投'
-                else:
-                    mtxt = '控成本ROI' if q.get('optimize') == 'roi' else '控成本出价'
-                v = q.get('values') or {}
-                vb = []
-                if v.get('budget'):
-                    vb.append('预算 %s' % v.get('budget'))
-                if mode == 'volume':
-                    if v.get('duration'):
-                        vb.append('时长 %s' % v.get('duration'))
-                elif q.get('optimize') == 'roi':
-                    if v.get('roi') or v.get('roi1h'):
-                        vb.append('ROI %s' % (v.get('roi') or v.get('roi1h')))
-                else:
-                    if v.get('bid'):
-                        vb.append('出价 %s' % v.get('bid'))
-                s = q.get('status') or 'pending'
-                tag = {'filled': 'ok', 'failed': 'fail', 'filling': 'pending'}.get(s, 'gray')
-                vals = (st_label.get(s, s) + ('*' if s == 'filled' else ''), q.get('accountName') or '', q.get('name') or '', mtxt, ' · '.join(vb) or '-',
-                        q.get('taskName') or '', _fmt_time(q.get('updatedAt') or q.get('createdAt'), True), q.get('note') or '')
-                tree.insert('', 'end', iid=qid, values=vals, tags=(tag,))
-            if keep and tree.exists(keep):
-                try:
-                    tree.selection_set(keep)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    def refresh_logs(self):
-        try:
-            with self.m.lock:
-                st = _st(self.m)
-                logs = [dict(x) for x in st['logs'][:300]]
-            tree = self.tree_logs
-            tree.delete(*tree.get_children())
-            lv_map = {'ok': '成功', 'info': '信息', 'warn': '提醒', 'error': '错误'}
-            for i, x in enumerate(logs):
-                lv = x.get('lv') or 'info'
-                tag = {'ok': 'ok', 'warn': 'slow', 'error': 'dead'}.get(lv, '')
-                tree.insert('', 'end', iid='l%d' % i, values=(_fmt_time(x.get('t')), lv_map.get(lv, lv),
-                                                              x.get('title') or '', x.get('detail') or ''), tags=((tag,) if tag else ()))
-        except Exception:
-            pass
-
-    # ── 计划监控动作 ──
-    def _sel_plan(self):
-        sel = self.tree_mon.selection()
-        key = self._mon_map.get(sel[0]) if sel else None
-        if not key:
-            self.set_status('先在「计划监控」里选中一条计划', warn=True)
-            return None
-        with self.m.lock:
-            p = _st(self.m)['monitor']['plans'].get(key)
-        if p is None:
-            self.set_status('这条计划已不在监控列表里，请重新采样', warn=True)
-            return None
-        return p
-
-    def act_sample(self):
-        request_monitor_sample(self.app, self.m, manual=True)
-
-    def act_mark(self):
-        p = self._sel_plan()
-        if not p:
-            return
-        dlg = MarkDialog(self, self.m, p.get('name') or p.get('id') or '')
-        self.wait_window(dlg)
-        if not dlg.result:
-            return
-        now = _now_ms()
-        with self.m.lock:
-            p2 = _st(self.m)['monitor']['plans'].get(p.get('k'))
-            if p2 is None:
-                return
-            _push_mark(p2, {'t': now, 'auto': False, 'type': dlg.result['type'], 'label': dlg.result['label'],
-                            'note': dlg.result['note'], 'text': dlg.result['text']})
-            name = p2.get('name') or ''
-        _log(self.m, 'info', '标注动作 · %s' % name, dlg.result['text'])
-        self.m.save_snapshot()
-        self.refresh_monitor()
-        self.refresh_logs()
-        self.set_status('已标注动作：%s（%s）→ 之后看消耗有没有重新起来' % (name[:20], dlg.result['text']))
-
-    def act_mute(self):
-        p = self._sel_plan()
-        if not p:
-            return
-        with self.m.lock:
-            p2 = _st(self.m)['monitor']['plans'].get(p.get('k'))
-            if p2 is None:
-                return
-            p2['muted'] = not bool(p2.get('muted'))
-            muted = p2['muted']; name = p2.get('name') or ''
-        _log(self.m, 'info', ('忽略计划 · ' if muted else '恢复计划 · ') + name, '忽略后不再对该计划发异常提醒，仍继续采样显示')
-        self.m.save_snapshot()
-        self.refresh_monitor()
-        self.refresh_logs()
-        self.set_status(('已忽略：' if muted else '已恢复：') + name[:24])
-
-    def act_delplan(self):
-        p = self._sel_plan()
-        if not p:
-            return
-        with self.m.lock:
-            p2 = _st(self.m)['monitor']['plans'].get(p.get('k'))
-            if p2 is None:
-                return
-            p2['delPlan'] = not bool(p2.get('delPlan'))
-            on = p2['delPlan']; name = p2.get('name') or ''
-        _log(self.m, 'info', ('标记待删计划 · ' if on else '取消待删标记 · ') + name)
-        self.m.save_snapshot()
-        self.refresh_monitor()
-        self.refresh_logs()
-        self.set_status(('已标记为待删计划：' if on else '已取消待删标记：') + name[:24])
-
-    def act_rebuild(self, keys=None):
-        """重建所选计划：按每条计划原本的 放量 / 控成本ROI / 控成本出价 + 原计划名称、原值 加入追投队列。"""
-        if keys is None:
-            keys = self._target_plan_keys()
-        elif isinstance(keys, str):
-            keys = [keys]
-        keys = list(keys or [])
-        if not keys:
-            self.set_status('先勾选要重建的计划（第一列 ☐ → ☑），或右键某一行选「重建所选计划」', warn=True)
-            return []
-        ok = []
-        errs = []
-        for k in keys:
-            q, msg = rebuild_plan(self.m, k)
-            if q is not None:
-                ok.append(q)
-            else:
-                errs.append(msg or '重建失败')
-        if ok:
-            names = '、'.join('%s（%s）' % ((q.get('name') or '')[:16], '放量' if q.get('mode') == 'volume' else ('控成本·' + ('ROI' if q.get('optimize') == 'roi' else '出价'))) for q in ok[:6])
-            _log(self.m, 'info', '按原类型重建计划 · 已加入追投队列 %d 条' % len(ok),
-                 names + (' 等' if len(ok) > 6 else '') + '；同名同值（预算 / ROI 或出价 / 时长），只入队，到「追投队列」执行（不会自动提交）')
+                r = _room_state(_st(self.m), self.mon_key)
+                r['autoScan'] = bool(self.auto_var.get())
             self.m.save_snapshot()
-        if errs:
-            _log(self.m, 'warn', '部分计划重建未加入队列', '；'.join(errs[:6]))
-        self.refresh_monitor()
-        self.refresh_queue()
-        self.refresh_logs()
-        if ok and not errs:
-            self.set_status('已按原类型同名重建 %d 条计划并加入追投队列（到「追投队列」页执行，绝不自动提交）' % len(ok))
-        elif ok:
-            self.set_status('已重建 %d 条并加入队列；%d 条未加入：%s' % (len(ok), len(errs), errs[0][:80]), warn=True)
-        else:
-            self.set_status('重建未加入队列：' + (errs[0] if errs else '失败')[:140], warn=True)
-        return ok
-
-    def act_delete_plans(self, keys=None):
-        """删除所选计划：仅从本软件「计划监控」列表移除，不动千川页面、不删任务记录。"""
-        if keys is None:
-            keys = self._target_plan_keys()
-        elif isinstance(keys, str):
-            keys = [keys]
-        keys = list(keys or [])
-        if not keys:
-            self.set_status('先勾选要删除的计划（第一列 ☐ → ☑），或右键某一行选「删除所选计划」', warn=True)
-            return []
-        names = []
-        with self.m.lock:
-            plans = _st(self.m)['monitor']['plans']
-            for k in keys:
-                p = plans.get(k)
-                if p:
-                    names.append(p.get('name') or p.get('id') or str(k))
-        if not names:
-            self.set_status('所选计划已不在监控列表里', warn=True)
-            return []
-        sample = '、'.join(x[:18] for x in names[:5]) + (' 等' if len(names) > 5 else '')
-        if not messagebox.askyesno('删除所选计划',
-                                   '从「计划监控」列表移除所选 %d 条计划？\n%s\n\n只删除本软件的监控记录：不动千川页面、不删任务记录（任务记录可在「任务记录」页单独删除）。' % (len(names), sample),
-                                   parent=self):
-            return []
-        removed = delete_plans(self.m, keys)
-        for k in keys:
-            self._mon_checked.discard(k)
-        if removed:
-            _log(self.m, 'info', '删除计划（仅从监控列表移除）', '、'.join(removed[:8]) + (' 等 %d 条' % len(removed) if len(removed) > 8 else ''))
-        self.refresh_monitor()
-        self.refresh_logs()
-        self.set_status('已从计划监控列表移除 %d 条计划（未改动千川页面）' % len(removed))
-        return removed
-
-    def act_clear_mon(self):
-        if not messagebox.askyesno('清空监控', '清空「计划监控」里的全部计划与采样数据？\n（不影响任务记录与追投队列）', parent=self):
-            return
-        with self.m.lock:
-            st = _st(self.m)
-            st['monitor'] = {'plans': {}, 'byAcc': {}}
-        self._mon_checked.clear()
-        _log(self.m, 'info', '清空计划监控', '已清空全部监控计划与采样数据')
-        self.m.save_snapshot()
-        self.refresh_monitor()
-        self.refresh_logs()
-
-    def act_export_csv(self):
-        path = filedialog.asksaveasfilename(parent=self, defaultextension='.csv',
-                                           initialfile='计划流速监控_%s.csv' % datetime.now().strftime('%Y%m%d_%H%M'),
-                                           filetypes=[('CSV 文件', '*.csv')])
-        if not path:
-            return
-        try:
-            with self.m.lock:
-                st = _st(self.m)
-                n = export_monitor_csv(export_state(st) or st, path)
-            self.set_status('已导出 %d 条计划到：%s' % (n, os.path.basename(path)))
-        except Exception as e:
-            self.set_status('导出失败：' + str(e)[:100], warn=True)
-
-    # ── 任务记录动作 ──
-    def act_scan(self):
-        request_scan_page(self.app, self.m, manual=True)
-
-    def act_read_sel(self):
-        rid = self._sel_rec_id()
-        if not rid:
-            self.set_status('先在「任务记录」里选中一条记录', warn=True)
-            return
-        request_materials(self.app, self.m, rec_ids=[rid])
-
-    def act_check_mats(self):
-        rid = self._sel_rec_id()
-        if not rid:
-            self.set_status('先在「任务记录」里选中一条记录', warn=True)
-            return
-        request_check_materials(self.app, self.m, rid)
-
-    def act_add_queue(self, mode, optimize):
-        rid = self._sel_rec_id()
-        if not rid:
-            self.set_status('先在「任务记录」里选中一条记录', warn=True)
-            return
-        request_add_queue(self.app, self.m, rid, mode, optimize)
-
-    def act_protect(self):
-        rid = self._sel_rec_id()
-        if not rid:
-            self.set_status('先在「任务记录」里选中一条记录', warn=True)
-            return
-        with self.m.lock:
-            rec = _st(self.m)['records'].get(rid)
-            if rec is None:
-                return
-            rec['protected'] = not bool(rec.get('protected'))
-            on = rec['protected']; name = rec.get('name') or ''
-        _log(self.m, 'info', ('开启保护 · ' if on else '解除保护 · ') + name)
-        self.m.save_snapshot()
-        self.refresh_records()
-        self.refresh_logs()
-
-    def act_del_record(self):
-        rid = self._sel_rec_id()
-        if not rid:
-            self.set_status('先在「任务记录」里选中一条记录', warn=True)
-            return
-        with self.m.lock:
-            rec = _st(self.m)['records'].get(rid)
-            if rec is None:
-                return
-            if rec.get('protected'):
-                name = rec.get('name') or ''
-                messagebox.showinfo('已保护', '「%s」已开启保护，需先解除保护再删除。' % name[:30], parent=self)
-                return
-            name = rec.get('name') or ''
-        if not messagebox.askyesno('删除记录', '删除任务记录「%s」？（已生成的追投队列项不受影响）' % name[:40], parent=self):
-            return
-        with self.m.lock:
-            st = _st(self.m)
-            st['records'].pop(rid, None)
-            st['order'] = [x for x in st['order'] if x != rid]
-        _log(self.m, 'info', '删除任务记录 · ' + name)
-        self.m.save_snapshot()
-        self.refresh_records()
-        self.refresh_logs()
-
-    # ── 追投队列动作 ──
-    def act_queue_run(self):
-        sel = self.tree_queue.selection()
-        if not sel:
-            self.set_status('先在「追投队列」里选中一条', warn=True)
-            return
-        request_queue_run(self.app, self.m, str(sel[0]))
-
-    def act_queue_del(self):
-        sel = self.tree_queue.selection()
-        if not sel:
-            return
-        qid = str(sel[0])
-        with self.m.lock:
-            st = _st(self.m)
-            st['queue'] = [q for q in st['queue'] if str(q.get('qid')) != qid]
-        self.m.save_snapshot()
-        self.refresh_queue()
-
-    def act_queue_clear(self):
-        with self.m.lock:
-            st = _st(self.m)
-            st['queue'] = [q for q in st['queue'] if q.get('status') not in ('filled', 'failed')]
-        self.m.save_snapshot()
-        self.refresh_queue()
-
-    def act_clear_logs(self):
-        with self.m.lock:
-            _st(self.m)['logs'] = []
-        self.m.save_snapshot()
-        self.refresh_logs()
-
-    # ── 设置 ──
-    def fill_settings(self):
-        try:
-            with self.m.lock:
-                st = _st(self.m)
-                cfg = mon_config(st['settings']['monitor'])
-                for k in self.set_vars:
-                    self.set_vars[k].set(str(cfg.get(k, '')))
-                self.sv_enabled.set(bool(cfg.get('enabled', True)))
-                self.sv_autoread.set(bool(st['settings'].get('autoReadMaterials', True)))
-                self.sv_uncheck.set(bool(st['settings'].get('uncheckExtra', True)))
-                self.sv_tpl.set(str(st['settings'].get('taskNameTemplate') or '{plan}'))
+            self.set_status('自动扫描：%s（监控页刷新并上报后自动扫描计划，剔除已消失计划）' % ('开启' if self.auto_var.get() else '关闭'))
         except Exception:
             pass
 
-    def act_save_settings(self):
-        raw = {}
-        for k, var in self.set_vars.items():
-            try:
-                raw[k] = float(str(var.get()).strip())
-            except ValueError:
-                self.set_status('「%s」请输入数字' % k, warn=True)
-                return
-        raw['enabled'] = bool(self.sv_enabled.get())
-        cfg = mon_config(raw)
-        with self.m.lock:
-            st = _st(self.m)
-            st['settings']['monitor'] = cfg
-            st['settings']['autoReadMaterials'] = bool(self.sv_autoread.get())
-            st['settings']['uncheckExtra'] = bool(self.sv_uncheck.get())
-            st['settings']['taskNameTemplate'] = str(self.sv_tpl.get() or '{plan}').strip()[:80] or '{plan}'
-        _log(self.m, 'info', '保存追投助手设置', '采样间隔 %ds · 窗口 %d 分 · 变慢线 %d%% · 停流 %d 分 · 峰速门槛 %g' % (
-            cfg['intervalSec'], cfg['windowMin'], _js_round(cfg['slowRatio'] * 100), cfg['deadMin'], cfg['minPeak']))
-        self.m.save_snapshot()
-        self.fill_settings()
-        self.refresh_monitor()
-        self.refresh_logs()
-        self.set_status('设置已保存（监控规则立即生效）')
+    # ── 扫描 ──
+    def act_scan(self):
+        rid = request_plan_scan(self.app, self.m, self.mon_key, detail=True, manual=True)
+        if rid:
+            self.set_status('正在扫描绑定的调控页（追投页）…包含计划内详细素材，可能需要几十秒，请稍候')
+        else:
+            self.refresh_all()
 
-    # ── 定时刷新界面（后台采样由主界面 tick → auto_tick 驱动） ──
+    def act_sync(self):
+        rid = request_plan_scan(self.app, self.m, self.mon_key, detail=False, manual=True)
+        if rid:
+            self.set_status('正在快速同步计划页面（不读素材明细）…')
+        else:
+            self.refresh_all()
+
+    # ── 批量 / 右键操作 ──
+    def act_rebuild_batch(self):
+        self.act_rebuild(None, False)
+
+    def act_pause_batch(self):
+        self.act_pause(None)
+
+    def _names(self, keys):
+        return '、'.join((self._plans_cache.get(k) or {}).get('name') or k for k in keys[:6]) + (' 等' if len(keys) > 6 else '')
+
+    def act_rebuild(self, keys=None, pause=False):
+        m = self.m
+        if isinstance(keys, str):
+            keys = [keys]
+        keys = [k for k in (keys if keys is not None else self._target_keys()) if k in self._plans_cache]
+        if not keys:
+            self.set_status('先勾选计划（第一列 ☐ → ☑）或右键某一行选择「重建该计划 / 重建并暂停」', warn=True)
+            return 0
+        msg = ('将在绑定的「素材页」用每条计划自己的素材与参数（原类型 放量/控成本ROI/控成本出价、原计划名称、原预算/ROI或出价/时长）'
+               '自动勾选素材 → 点追投 → 填数 → 提交创建新计划：\n%s（共 %d 条）\n\n' % (self._names(keys), len(keys)))
+        if pause:
+            msg += '重建提交成功后，会接着在绑定的「调控页」把原计划暂停（重建并暂停）。\n'
+            msg += '若某条重建失败，不会暂停对应的原计划。\n'
+        msg += '\n确定继续吗？'
+        if not messagebox.askyesno('重建并暂停' if pause else '重建计划', msg, parent=self):
+            return 0
+        n = queue_jobs(m, self.mon_key, keys, 'rebuild_pause' if pause else 'rebuild')
+        if n:
+            _log(m, 'info', '加入重建队列 · %s' % ('重建并暂停' if pause else '重建'), '%s（%d 条）' % (self._names(keys), n))
+            self.set_status('已加入队列 %d 条（%s），将按顺序在页面执行；可点素材页/调控页查看进度…'
+                            % (n, '重建并暂停' if pause else '重建'))
+        else:
+            self.set_status('这些计划已经在队列里了（待执行 / 执行中）', warn=True)
+        self.refresh_plans()
+        return n
+
+    def act_pause(self, keys=None):
+        m = self.m
+        if isinstance(keys, str):
+            keys = [keys]
+        keys = [k for k in (keys if keys is not None else self._target_keys()) if k in self._plans_cache]
+        if not keys:
+            self.set_status('先勾选要暂停的计划，或右键某一行选择「暂停该计划」', warn=True)
+            return 0
+        if not messagebox.askyesno('暂停计划',
+                                   '将在绑定的「调控页」点击暂停所选计划（共 %d 条）：\n%s\n\n只点计划行内的暂停按钮 / 开关，找不到会回报失败，不会误点其他按钮。\n确定继续吗？'
+                                   % (len(keys), self._names(keys)), parent=self):
+            return 0
+        n = queue_jobs(m, self.mon_key, keys, 'pause')
+        if n:
+            _log(m, 'info', '加入暂停队列', '%s（%d 条）' % (self._names(keys), n))
+            self.set_status('已加入队列：暂停 %d 条计划，将按顺序在调控页执行…' % n)
+        else:
+            self.set_status('这些计划已经在暂停 / 重建队列里了', warn=True)
+        self.refresh_plans()
+        return n
+
+    # ── 定时刷新 ──
     def _tick(self):
         if not self.alive():
             return
         try:
-            self.refresh_browsers()
-            self.refresh_monitor()
-            self.refresh_queue()
-            self.refresh_logs()
+            self.refresh_info()
+            self.refresh_plans()
         except Exception:
             pass
-        self.after(2500, self._tick)
+        self.after(2000, self._tick)
 
 
-
-def open_center(app, mod):
-    """软件顶部「🛠 追投助手」→ 打开追投助手中心（已打开则切到前面）。"""
+def open_center(app, mod, mon_key=None):
+    """主页直播间卡片点击 → 打开该直播间的追投助手（已打开则切到前面；切换直播间会重建窗口）。"""
     global M
     M = mod
     _sync_theme(mod)
+    if not mon_key:
+        try:
+            with mod.lock:
+                now = time.time()
+                online = [k for k, mm in (mod.store.get('monitors') or {}).items() if isinstance(mm, dict) and mod.mon_is_online(mm, now)]
+                mon_key = (online or list((mod.store.get('monitors') or {}).keys()) or [''])[0]
+        except Exception:
+            mon_key = ''
+    if not mon_key:
+        return None
     w = getattr(app, 'asst_win', None)
     try:
         if w is not None and w.alive():
-            w.deiconify(); w.lift(); w.focus_force(); w.refresh_all()
-            return w
+            if getattr(w, 'mon_key', None) == mon_key:
+                w.deiconify(); w.lift(); w.focus_force(); w.refresh_all()
+                return w
+            w.close()
     except Exception:
         pass
-    w = AssistantCenterWindow(app, mod)
+    w = AssistantCenterWindow(app, mod, mon_key)
     app.asst_win = w
     return w

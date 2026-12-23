@@ -58,7 +58,12 @@
       out.materials = [];
       if (!r || !r.ok) return out;
       var targets = (Array.isArray(args.targets) ? args.targets : []).filter(function (p) { return p && p.id; });
+      // v1.16.0：一键扫描没有预先的目标清单时，自动对当前页扫描到的全部计划读取素材（含计划内详细素材）
+      if (!targets.length && args.all === true) {
+        targets = (r.records || []).map(function (rec) { return { id: rec.id, planId: rec.planId || '', name: rec.name || '', materialCount: rec.materialCount || 0 }; });
+      }
       if (!targets.length) return out;
+      var wantDetail = args.detail === true;   // 手动一键扫描：即使接口旁路已给 ID，也悬停素材列读取素材明细（名称 / 列表）
       // ① 接口只读旁路（快，一般几十毫秒）：旁听到的「任务 + 素材ID」直接补全
       var nk = function (s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase(); };
       try {
@@ -75,6 +80,7 @@
           }
           if (hint && (hint.materialIds || []).length > have) {
             rec.materialIds = hint.materialIds.slice();
+            rec.materialItems = hint.materialIds.map(function (id) { return { id: String(id), name: '' }; });
             rec.materialsSource = 'api';
             if (!rec.materialCount) rec.materialCount = hint.materialIds.length;
           }
@@ -88,9 +94,11 @@
         var rec = recById[String(p.id)];
         var have = rec ? (rec.materialIds || []).length : 0;
         var exp = rec ? (rec.materialCount || 0) : 0;
-        if (have && (!exp || have >= exp)) {
+        // detail=true 时，接口旁路只有 ID 没有素材明细名称 → 仍悬停素材列读浮层（得到 items 名称/列表）
+        if (have && (!exp || have >= exp) && !wantDetail) {
+          var apiItems = (rec.materialItems && rec.materialItems.length ? rec.materialItems : rec.materialIds.map(function (id) { return { id: String(id), name: '' }; }));
           out.materials.push({ id: String(p.id), planId: String(p.planId || ''), name: String(p.name || ''),
-                               ok: true, ids: rec.materialIds.slice(), error: '', source: 'api' });
+                               ok: true, ids: rec.materialIds.slice(), items: apiItems, error: '', source: 'api' });
         } else {
           plans.push(p);
         }
@@ -102,9 +110,11 @@
         results = await D().readPageMaterials(plans, r.matCells, { timeout: args.timeout || 1400 });
       } catch (e) { results = []; }
       (results || []).forEach(function (x) {
+        var its = [];
+        try { its = (x.items || []).filter(function (it) { return it && it.id; }).map(function (it) { return { id: String(it.id), name: String(it.name || '').slice(0, 120) }; }); } catch (e) { its = []; }
         out.materials.push({
           id: String(x.id || ''), planId: String(x.planId || ''), name: String(x.name || ''),
-          ok: !!x.ok, ids: Array.isArray(x.ids) ? x.ids : [],
+          ok: !!x.ok, ids: Array.isArray(x.ids) ? x.ids : [], items: its,
           error: String(x.error || '').slice(0, 120), source: 'hover'
         });
       });
@@ -154,9 +164,17 @@
         mode: args.mode === 'volume' ? 'volume' : 'cost',
         optimize: args.optimize || 'roi',
         values: args.values || {},
-        calib: args.calib || null
+        calib: args.calib || null,
+        submit: !!args.submit   // v1.16.0：重建计划时=true（自动提交创建新计划）；旧追投队列不传，绝不点提交
       });
       return { audit: audit, res: res };
+    },
+    // v1.16.0：在追投任务列表页暂停指定计划（按计划名 / 计划ID 找行内“暂停”按钮或开关，找不到就回报失败，不误点）
+    'pausePlans': async function (args) {
+      args = args || {};
+      var res = await D().pausePlans(args.targets || []);
+      res.page = pageMeta();
+      return res;
     },
     'pageInfo': function () {
       var p = {};

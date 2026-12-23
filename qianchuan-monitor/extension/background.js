@@ -5,7 +5,9 @@ const HOST = 'qianchuan.jinritemai.com';
 const EXT_VER = (() => { try { return chrome.runtime.getManifest().version || ''; } catch (_) { return ''; } })();   // 本扩展版本号（随每次上报带给软件，用于核对各浏览器是否已更新）
 const HELLO_URL = 'http://127.0.0.1:8765/hello';
 const ROUND_URL = 'http://127.0.0.1:8765/round';   // 每轮刷新/采集开始前的心跳：软件据此判断浏览器是否已关闭、本轮是否真的在刷新
-const MONCFG_URL = 'http://127.0.0.1:8765/moncfg';  // 直播间设置：各账号勾选的监控网页（每轮采集前读取；空 = 不限制，刷新全部监控页）
+const MONCFG_URL = 'http://127.0.0.1:8765/moncfg';  // 旧版：各账号勾选的监控网页（保留兼容）
+const TABCFG_URL = 'http://127.0.0.1:8765/tabcfg';  // v1.16.0：直播间绑定的标签页（未绑定的标签页受保护：不刷新/不采集/不改动）
+const LAYOUT_URL = 'http://127.0.0.1:8765/tab_layout';  // v1.16.0：浏览器标签页顺序（软件按标签位置显示数字编号，移动标签页即更新）
 
 let myBrowserId = '';          // 本浏览器实例的固定 ID（多开浏览器时各直播间互不串台）
 let lastSeq = 0;
@@ -98,6 +100,34 @@ async function getMonCfg(bid) {
     const j = await r.json();
     return (j && j.accts) || {};
   } catch (_) { return {}; }
+}
+
+async function getTabCfg(bid) {
+  try {
+    const r = await withTimeout(fetch(TABCFG_URL + '?bid=' + encodeURIComponent(bid), { cache: 'no-store' }), 5000, 'tabcfg');
+    if (!r || !r.ok) return { tabs: {} };
+    const j = await r.json();
+    return (j && j.tabs && typeof j.tabs === 'object') ? j : { tabs: {} };
+  } catch (_) { return { tabs: {} }; }
+}
+
+// 把当前浏览器所有千川标签的「窗口 + 顺序号」告诉软件（标签页移动 / 增删时自动上报）
+let layoutTimer = null;
+function scheduleTabLayout(delay) {
+  try { if (layoutTimer) clearTimeout(layoutTimer); } catch (_) {}
+  layoutTimer = setTimeout(() => { layoutTimer = null; postTabLayout().catch(() => {}); }, typeof delay === 'number' ? delay : 450);
+}
+async function postTabLayout() {
+  const bid = await idReady;
+  let tabs = [];
+  try { tabs = await chrome.tabs.query({}); } catch (_) { return; }
+  const qc = tabs.filter(t => isQcUrl(t.url));
+  const body = { browserId: bid, ts: Date.now(), tabs: qc.map(t => ({
+    id: t.id, windowId: t.windowId, index: typeof t.index === 'number' ? t.index : 0,
+    title: String(t.title || '').slice(0, 80), url: String(t.url || '').slice(0, 400),
+    active: !!t.active
+  })) };
+  try { await fetch(LAYOUT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); } catch (_) {}
 }
 
 function getPausedMap() {
@@ -350,35 +380,16 @@ async function collectAllInner(opts) {
   // 详情页判定更稳：当前子标签是「调控」(tkActive) 或表头带「任务名称/计划名称」(hasName，素材表没有) 才算
   const isMon = (t, pr) => !!(pr && pr.hasTable && (!pr.detail || pr.tkActive || pr.hasName) && !/\/brand_bid\//.test(t.url || ''));
 
-  // 各标签分组名提前取好：判断「勾选监控网页」时要按账号键（g:<分组名> / a:<户ID>）在 /moncfg 里查
-  let gtitleMap = {};
-  try { gtitleMap = await fetchGroupTitleMap(qc); } catch (_) {}
-  const liveTabIds = new Set(qc.map(t => t.id));
-
-  // 直播间设置「勾选监控网页」：该账号勾选列表为空 = 不限制（刷新全部监控页）；否则只处理勾选的网页。
-  // 条目可以是页面 URL 键（整条网址生效）或「URL键@t标签号」（同网址多开时只勾这一个标签，按网页区分）。
-  let mcfg = {};
-  try { mcfg = await getMonCfg(bid); } catch (_) {}
-  const tickedOf = (x) => {
+  // v1.16.0：只对「直播间设置里绑定到某直播间」的标签页做刷新/采集/改动；其他未绑定标签页一律保护（只做只读探测，用于列举绑定）
+  let tcfg = { tabs: {} };
+  try { tcfg = await getTabCfg(bid); } catch (_) {}
+  const boundOf = (tabId) => {
     try {
-      const gt = (x.t && x.t.groupId != null && x.t.groupId >= 0) ? (gtitleMap[x.t.groupId] || '') : '';
-      const ac = tabAcctOf(x.t, x.pr || {}, gt).key;
-      const ks = (mcfg && Array.isArray(mcfg[ac])) ? mcfg[ac] : null;
-      if (!ks || !ks.length) return true;
-      const k = pageUrlKey(x.t.url);
-      for (const e of ks) {
-        const s = String(e || '');
-        const i = s.indexOf('@t');
-        const kk = i < 0 ? s : s.slice(0, i);
-        if (kk !== k) continue;
-        if (i < 0) return true;                          // 整条网址勾选
-        const tid = Number(s.slice(i + 2));
-        if (tid === x.t.id) return true;                 // 精确勾了这个标签
-        if (!liveTabIds.has(tid)) return true;           // 当时勾的标签已不存在（浏览器重启 / 标签关闭）→ 按整条网址生效
-      }
-      return false;
-    } catch (_) { return true; }
+      const b = tcfg && tcfg.tabs && tcfg.tabs[String(tabId)];
+      return (b && typeof b === 'object') ? b : null;
+    } catch (_) { return null; }
   };
+  const isBoundMon = (x) => { const b = boundOf(x.t.id); return !!(b && b.kind === 'monitor'); };
 
   // 定时轮次（每 5 分钟一次）：先把每个「已勾选的监控页」F5 刷新，等新页面渲染好再重新探测、采集
   // （未勾选的网页：不刷新、不采集、不改动，只在下面做一次只读探测，上报为候选监控页供勾选）
@@ -386,7 +397,7 @@ async function collectAllInner(opts) {
     if (refreshingRound) return;
     refreshingRound = true;
     try {
-      const mon0 = infos.filter(x => isMon(x.t, x.pr) && tickedOf(x));
+      const mon0 = infos.filter(x => isMon(x.t, x.pr) && isBoundMon(x));
       if (mon0.length) {
         suppressAutoUntil = Date.now() + 75000;   // 本轮刷新引起的加载完成，不再触发额外采集
         try { await refreshMonitorTabs(mon0); } catch (_) {}
@@ -405,7 +416,7 @@ async function collectAllInner(opts) {
   if (opts && opts.refresh) {
     for (const hk in hlByMon) {
       const rec = hlByMon[hk];
-      if (rec && rec.tabId != null && (rec.cmd.hits || []).length && qc.some(t => t.id === rec.tabId)) {
+      if (rec && rec.tabId != null && (rec.cmd.hits || []).length && qc.some(t => t.id === rec.tabId) && isBoundMon({ t: { id: rec.tabId } })) {
         try { await sendHighlight(rec.tabId, rec.cmd); } catch (_) {}
       }
     }
@@ -413,15 +424,15 @@ async function collectAllInner(opts) {
 
   for (const g of groups) {
     if (mp && mp[bid + '|' + g.acct]) continue;   // 该账号单独暂停了监控
-    try { await reportAcctGroup(bid, g, opts, isMon, tickedOf); } catch (_) {}
+    try { await reportAcctGroup(bid, g, opts, isMon, boundOf); } catch (_) {}
   }
 }
 
 // 上报一个账号（同一浏览器里的一个标签分组 / 一个千川户）本轮的数据
-async function reportAcctGroup(bid, g, opts, isMon, tickedOf) {
+async function reportAcctGroup(bid, g, opts, isMon, boundOf) {
   const gTabs = g.tabs;
-  // 已勾选 / 未单独勾选限制（tickedOf 缺省=true）的监控页才采集；未勾选的监控页只读探测、作为候选页上报
-  const okMon = (x) => isMon(x.t, x.pr) && (!tickedOf || tickedOf(x));
+  // v1.16.0：只有「绑定为该直播间调控页（kind=monitor）」的标签才刷新/采集；未绑定、素材页等只读探测作为候选页上报
+  const okMon = (x) => { const b = boundOf ? boundOf(x.t.id) : null; return isMon(x.t, x.pr) && !!(b && b.kind === 'monitor'); };
   const monitors = gTabs.filter(okMon);
   monitors.sort((a, b) => monitorRank(b.t, b.pr) - monitorRank(a.t, a.pr));
   const primaryId = monitors.length ? monitors[0].t.id : null;   // 每个账号各有一张主监控页：每次自动切今天+刷新
@@ -485,11 +496,16 @@ async function reportAcctGroup(bid, g, opts, isMon, tickedOf) {
   const hasAcc = !!(account.aavid || account.name || account.balance != null || account.daily || account.mode);
   for (const x of gTabs) {
     const isMonRaw = isMon(x.t, x.pr);
-    const isMonitor = isMonRaw && (!tickedOf || tickedOf(x));   // 未勾选的监控页：cand=true 但不采集/不自动切日期筛选
+    const bd = boundOf ? boundOf(x.t.id) : null;
+    const isMonitor = isMonRaw && !!(bd && bd.kind === 'monitor');   // 未绑定标签页：cand=只读候选、不采集/不自动切日期筛选/不刷新
     const base = {
       tabId: x.t.id, url: x.t.url, title: x.t.title,
+      index: typeof x.t.index === 'number' ? x.t.index : 0,
+      windowId: typeof x.t.windowId === 'number' ? x.t.windowId : -1,
       cand: isMonRaw,
-      monitor: isMonitor, detail: !!(x.pr && x.pr.detail),
+      monitor: isMonitor,
+      bound: !!bd, bindKind: bd ? String(bd.kind || '') : '', bindMon: bd ? String(bd.mon || '') : '',
+      detail: !!(x.pr && x.pr.detail),
       hasTable: !!(x.pr && x.pr.hasTable), hasName: !!(x.pr && x.pr.hasName),
       tkActive: !!(x.pr && x.pr.tkActive),
       planInfo: (x.pr && x.pr.planInfo) || null,
@@ -522,18 +538,10 @@ async function reportAcctGroup(bid, g, opts, isMon, tickedOf) {
     }
   }
 
-  // 汇总本账号计划清单；自动为尚未打开详情页的计划补一个后台标签
+  // 汇总本账号计划清单（v1.16.0 起不再自动新开计划详情标签，避免打乱标签顺序 / 影响未绑定标签页）
   const plans = new Map();
   for (const p of pages) for (const pl of (p.plans || [])) if (pl && pl.id) plans.set(pl.id, pl);
-  const covered = new Set();
-  for (const x of gTabs) {
-    const mm = (x.t.url || '').match(/adId=(\d{10,})/);
-    if (mm) covered.add(mm[1]);
-  }
-  const missing = Array.from(plans.values()).filter(p => !covered.has(p.id) && p.href).slice(0, 3);
-  for (const p of missing) {
-    try { await chrome.tabs.create({ url: p.href, active: false }); } catch (_) {}
-  }
+  const missing = [];
 
   try {
     await fetch(REPORT_URL, {
@@ -546,6 +554,7 @@ async function reportAcctGroup(bid, g, opts, isMon, tickedOf) {
         ua: navigator.userAgent,
         acct: g.acct,               // 本浏览器内按账号区分：a:<户ID> / g:<标签分组>（无户ID 时）/ 空=旧版单账号
         groupTitle: g.title || '',  // 标签分组名（有 tabGroups 权限时）
+        primaryTabId: primaryId || null,   // 本组主调控页标签（软件按这个标签页识别直播间 + 取标签页序号）
         tabCount: gTabs.length,
         pages,
         plans: Array.from(plans.values()),
@@ -702,32 +711,60 @@ async function runAsstRun(cmd) {
     else {
       const args = cmd.args || {};
       const wantAcct = String(cmd.acct || args.acct || '');
-      // v1.15.0：追投助手按「目标账号」定位页面（账号 = 主页直播间设置的那个直播间，对应它绑定的网址 / 勾选网页）
+      const wantMon = String(cmd.monitor || args.monitor || '');
+      // v1.16.0：追投助手按直播间（monitor 键）只操作它在「直播间设置」里绑定的标签页 —
+      //   调控页（kind=monitor）用于计划扫描 / 暂停计划；素材页（kind=material）用于重建（勾素材→追投→填数→提交）
+      //   其他未绑定标签页一律保护，不刷新、不采集、不改动。
       let pool = qc.slice();
-      if (wantAcct) {
+      let boundApplied = false;
+      if (wantMon) {
+        let tcfg = { tabs: {} };
+        try { tcfg = await getTabCfg(bid); } catch (_) {}
+        const allKeys = Object.keys((tcfg && tcfg.tabs) || {});
+        if (allKeys.length) {
+          const bound = qc.filter(t => { const b = tcfg.tabs[String(t.id)]; return !!(b && String(b.mon || '') === wantMon); });
+          const kindOf = (t) => { const b = tcfg.tabs[String(t.id)]; return b ? String(b.kind || '') : ''; };
+          const isScan = ASST_TICK_FNS.indexOf(cmd.fn) >= 0;
+          if (isScan) {
+            const bm = bound.filter(t => kindOf(t) === 'monitor');
+            if (bm.length) { pool = bm; boundApplied = true; } else out.error = 'no-bound-monitor-tab';
+          } else if (cmd.fn === 'invest' || cmd.fn === 'checkMaterials') {
+            const bmat = bound.filter(t => kindOf(t) === 'material');
+            if (bmat.length) { pool = bmat; boundApplied = true; } else out.error = 'no-material-tab';
+          } else if (cmd.fn === 'pausePlans') {
+            const bmon = bound.filter(t => kindOf(t) === 'monitor');
+            if (bmon.length) { pool = bmon; boundApplied = true; } else out.error = 'no-bound-monitor-tab';
+          } else {
+            if (bound.length) { pool = bound; boundApplied = true; } else out.error = 'no-bound-tab';
+          }
+        }
+      }
+      if (!boundApplied && !out.error && wantAcct) {
+        // 兼容旧版（软件未提供 /tabcfg 绑定信息时）：按账号 + 旧勾选网页过滤
         let gmap = {};
         try { gmap = await fetchGroupTitleMap(qc); } catch (_) {}
         pool = qc.filter(t => tabAcctKey(t, gmap) === wantAcct);
         if (!pool.length) out.error = 'no-account-tab';
-      }
-      if (pool.length && wantAcct && ASST_TICK_FNS.indexOf(cmd.fn) >= 0) {
-        let mcfg = {};
-        try { mcfg = await getMonCfg(bid); } catch (_) {}
-        const ks = (mcfg && Array.isArray(mcfg[wantAcct])) ? mcfg[wantAcct] : null;
-        if (ks && ks.length) {
-          const liveIds = new Set(qc.map(t => t.id));
-          pool = pool.filter(t => tabTickedByCfg(t, ks, liveIds));
-          if (!pool.length) out.error = 'no-ticked-page';
+        if (pool.length && ASST_TICK_FNS.indexOf(cmd.fn) >= 0) {
+          let mcfg = {};
+          try { mcfg = await getMonCfg(bid); } catch (_) {}
+          const ks = (mcfg && Array.isArray(mcfg[wantAcct])) ? mcfg[wantAcct] : null;
+          if (ks && ks.length) {
+            const liveIds = new Set(qc.map(t => t.id));
+            pool = pool.filter(t => tabTickedByCfg(t, ks, liveIds));
+            if (!pool.length) out.error = 'no-ticked-page';
+          }
         }
       }
-      if (pool.length) {
+      if (pool.length && !out.error) {
         const mem = await asstTabPrefs(bid);
-        const probeFns = (cmd.fn === 'monitorSample' || cmd.fn === 'scanPage');
+        const probeFns = (cmd.fn === 'monitorSample' || cmd.fn === 'scanPage' || cmd.fn === 'scanWithMaterials');
         const preferActive = !!(args.prefer_active);   // 手动「立即采样 / 采集当前页」：先看用户当前页面
         const cands = [];
         const add = t => { if (t && t.id != null && !cands.some(x => x.id === t.id)) cands.push(t); };
         if (cmd.tab_id != null) add(pool.find(x => x.id === cmd.tab_id) || null);
-        const memId = mem[asstMemKey(cmd.fn, wantAcct)];
+        const memTag = (wantMon || '') + '|' + (wantAcct || '');
+        const memId = mem[asstMemKey(cmd.fn, memTag)];
         const memLegacy = memId != null ? memId : mem[cmd.fn];
         const memTab = memLegacy != null ? (pool.find(x => x.id === memLegacy) || null) : null;
         const actTab = pool.find(x => x.active) || null;
@@ -761,7 +798,7 @@ async function runAsstRun(cmd) {
           let res = null;
           try {
             res = await withTimeout(chrome.tabs.sendMessage(t.id, { type: 'qf_run', fn: cmd.fn, args: cmd.args || {} }),
-              probeFns ? Math.min(cmd.max_ms || 12000, 12000) : (cmd.max_ms || 180000), 'asst_run:' + cmd.fn);
+              (cmd.fn === 'scanWithMaterials' ? Math.max(15000, cmd.max_ms || 60000) : (probeFns ? Math.min(cmd.max_ms || 12000, 12000) : (cmd.max_ms || 180000))), 'asst_run:' + cmd.fn);
           } catch (e) { lastErr = String((e && e.message) || e).slice(0, 160); lastRes = null; continue; }
           if (res && res.ok) {
             lastRes = res; lastErr = '';
@@ -775,7 +812,7 @@ async function runAsstRun(cmd) {
           out.url = String(winner.url || '').slice(0, 300);
           out.ok = true;
           out.result = lastRes ? lastRes.result : null;
-          await asstRememberTab(bid, cmd.fn, winner.id, wantAcct);
+          await asstRememberTab(bid, cmd.fn, winner.id, memTag);
         } else if (lastRes && lastRes.ok) {
           const t0 = lastT || pool[0];
           out.tab_id = t0 && t0.id;
@@ -1243,6 +1280,20 @@ chrome.runtime.onConnect.addListener(port => {
 });
 
 // service worker 存活期间自身也保持 1 秒轮询；被回收后靠 alarms / 心跳重建
+/* v1.16.0：标签页顺序 / 增删变化 → 上报标签布局；采集后也补一次布局（软件按序号显示直播间） */
+try {
+  const onLayout = () => scheduleTabLayout(450);
+  if (chrome.tabs.onMoved) chrome.tabs.onMoved.addListener(onLayout);
+  if (chrome.tabs.onAttached) chrome.tabs.onAttached.addListener(onLayout);
+  if (chrome.tabs.onDetached) chrome.tabs.onDetached.addListener(onLayout);
+  if (chrome.tabs.onRemoved) chrome.tabs.onRemoved.addListener(onLayout);
+  if (chrome.tabs.onCreated) chrome.tabs.onCreated.addListener((t) => { if (t && isQcUrl(t.url)) scheduleTabLayout(900); });
+  if (chrome.tabs.onUpdated) chrome.tabs.onUpdated.addListener((id, info, t) => { if (t && isQcUrl(t.url) && (info.status === 'complete' || info.title)) scheduleTabLayout(700); });
+  if (chrome.windows && chrome.windows.onCreated) chrome.windows.onCreated.addListener(onLayout);
+  if (chrome.windows && chrome.windows.onRemoved) chrome.windows.onRemoved.addListener(onLayout);
+} catch (_) {}
+setTimeout(() => { scheduleTabLayout(1200); }, 1200);
+
 setInterval(pollCommands, 1000);
 pollCommands();   // 启动（含扩展重载/自动更新）后立刻取一次指令，尽快响应软件的重载与采集请求
 chrome.alarms.create('cmd_poll', { periodInMinutes: 0.5, delayInMinutes: 0.01 });

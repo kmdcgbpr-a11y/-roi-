@@ -1482,6 +1482,132 @@
     return String(inp.value);
   }
 
+  /* ---------- v1.16.0：重建提交 & 暂停计划（仅在追投弹窗 / 对应计划行内操作，找不到就报错不误点） ---------- */
+  function _btnVisible(el) {
+    try {
+      if (!el || !document.documentElement.contains(el)) return false;
+      if (isDisabledEl(el)) return false;
+      var r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return false;
+      var cs = getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return false;
+      return true;
+    } catch (e) { return false; }
+  }
+  function _btnCands(rootEl) {
+    var out = [];
+    try {
+      var nodes = (rootEl || document).querySelectorAll('button,[role="button"],a,input[type="button"],input[type="submit"]');
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!_btnVisible(el)) continue;
+        var t = norm(el.innerText || el.textContent || el.value || '');
+        if (t) out.push({ el: el, text: t });
+      }
+    } catch (e) {}
+    return out;
+  }
+  function findSubmitButton(modal) {
+    var order = ['提交', '提交审核', '提交并发布', '发布计划', '发布', '确认提交', '创建追投', '开始投放', '确定', '确认', '完成'];
+    // findChaseModal 可能只匹配到弹窗里的表单 body（提交按钮在父级 footer 里）→ 逐级向上找 3 层
+    var roots = [];
+    var cur = modal;
+    for (var up = 0; up < 4 && cur && cur !== document.body; up++) {
+      roots.push(cur);
+      cur = cur.parentElement;
+    }
+    if (!roots.length) roots.push(document);
+    for (var i = 0; i < order.length; i++) {
+      for (var r = 0; r < roots.length; r++) {
+        var cs = _btnCands(roots[r]);
+        for (var j = 0; j < cs.length; j++) if (cs[j].text === order[i]) return cs[j].el;
+      }
+    }
+    return null;
+  }
+  function findConfirmDialogButton() {
+    try {
+      var dlgSel = '.arco-modal,.semi-modal,.byted-modal,[role="dialog"],.ant-modal,.modal,[class*="modal"],[class*="dialog"],[class*="confirm"]';
+      var dlgs = document.querySelectorAll(dlgSel);
+      var order = ['确定', '确认', '提交', '继续', '同意'];
+      for (var d = 0; d < dlgs.length; d++) {
+        var el = dlgs[d];
+        if (!_btnVisible(el)) continue;
+        var cs = _btnCands(el);
+        for (var i = 0; i < order.length; i++) {
+          for (var j = 0; j < cs.length; j++) if (cs[j].text === order[i]) return cs[j].el;
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+  async function pausePlans(targets) {
+    targets = (Array.isArray(targets) ? targets : []).filter(function (t) { return t && (t.name || t.planId || t.id); });
+    var results = [];
+    function rowText(tr) { return norm(tr && (tr.innerText || tr.textContent || '')); }
+    function findRow(t) {
+      var trs = Array.prototype.slice.call(document.querySelectorAll('table tr'));
+      var byId = [], byName = [];
+      for (var i = 0; i < trs.length; i++) {
+        var tr = trs[i];
+        if (!tr || !tr.getClientRects || !tr.getClientRects().length) continue;
+        var tx = rowText(tr);
+        if (!tx) continue;
+        var pid = String(t.planId || ''), nm = String(t.name || '').replace(/\s+/g, ' ').trim();
+        if (pid && pid.length >= 8 && tx.indexOf(pid) !== -1) { byId.push(tr); continue; }
+        if (nm && nm.length >= 2 && tx.indexOf(nm) !== -1) byName.push(tr);
+      }
+      return byId[0] || byName[0] || null;
+    }
+    function findPauseControl(tr) {
+      var cands = [];
+      try { cands = Array.prototype.slice.call(tr.querySelectorAll('button,[role="button"],a,span,div')); } catch (e) {}
+      var pauseRe = /^(暂停|暂停追投|暂停投放|停投|停止|暂停计划|关闭计划)$/;
+      for (var i = 0; i < cands.length; i++) {
+        var el = cands[i];
+        if (!_btnVisible(el)) continue;
+        var t = norm(el.innerText || el.textContent || '');
+        if (pauseRe.test(t)) {
+          // 只取最内层（避免点到包着多个按钮的父容器）
+          var childHas = false;
+          try { childHas = !!el.querySelector('button,[role="button"],a'); } catch (e) {}
+          if (!childHas) return { el: el, kind: 'button', text: t };
+        }
+      }
+      try {
+        var sw = tr.querySelector('[role="switch"],.arco-switch,.semi-switch,.ant-switch,[class*="switch"]');
+        if (sw && _btnVisible(sw)) {
+          var cls = String(sw.className || '');
+          var on = sw.getAttribute('aria-checked') === 'true' || /checked|open|active/i.test(cls);
+          return { el: sw, kind: 'switch', on: on };
+        }
+      } catch (e) {}
+      return null;
+    }
+    for (var i = 0; i < targets.length; i++) {
+      var t = targets[i];
+      var res = { name: t.name || t.planId || '', planId: String(t.planId || ''), ok: false, error: '', already: false };
+      try {
+        var tr = findRow(t);
+        if (!tr) { res.error = '当前页面没找到这条计划（可能已翻页 / 已消失）'; results.push(res); continue; }
+        var tx = rowText(tr);
+        if (/(已暂停|已结束|已完成|已停投|已删除)/.test(tx) && !/调控中/.test(tx)) { res.ok = true; res.already = true; results.push(res); continue; }
+        var ctl = findPauseControl(tr);
+        if (!ctl) { res.error = '该行没找到“暂停”按钮或暂停开关'; results.push(res); continue; }
+        if (ctl.kind === 'switch' && ctl.on === false) { res.ok = true; res.already = true; results.push(res); continue; }
+        clickElStrong(ctl.el);
+        await sleep(420);
+        var cbtn = findConfirmDialogButton();
+        if (cbtn) { clickElStrong(cbtn); await sleep(550); }
+        res.ok = true;
+        results.push(res);
+        await sleep(350);
+      } catch (e) { res.error = String((e && e.message) || e).slice(0, 120); results.push(res); }
+    }
+    var okN = results.filter(function (x) { return x.ok; }).length;
+    return { ok: results.length > 0 && okN > 0, results: results, okCount: okN, total: targets.length };
+  }
+
   async function autoInvestAndFill(opts) {
     opts = opts || {};
     var mode = opts.mode === 'volume' ? 'volume' : 'cost';
@@ -1570,7 +1696,26 @@
       result.ok = result.filled.length > 0 && !result.failFilled.length && !result.missingFields.length && !result.missingValues.length;
       result.stage = 'done';
       result.ms = Date.now() - started;
-      result.submitClicked = false; // 永远不点弹窗里的“提交”
+      result.submitClicked = false;
+      // v1.16.0：只有显式 opts.submit=true（重建计划）才点提交；原来的追投队列（不传 submit）仍然绝不点提交
+      if (result.ok && opts.submit) {
+        result.stage = 'submit';
+        var sbtn = findSubmitButton(modal);
+        if (!sbtn) {
+          result.ok = false;
+          result.stage = 'submit';
+          result.error = '数据已填好，但弹窗里没找到“提交 / 发布 / 确定”按钮，未提交';
+          result.ms = Date.now() - started;
+          return result;
+        }
+        clickElStrong(sbtn);
+        result.submitClicked = true;
+        await sleep(500);
+        var cbtn = findConfirmDialogButton();
+        if (cbtn) { clickElStrong(cbtn); await sleep(550); }
+        result.stage = 'done';
+        result.ms = Date.now() - started;
+      }
       return result;
     } catch (e) {
       result.stage = 'error';
@@ -2111,6 +2256,8 @@
     readHoveredOverlay: readHoveredOverlay,
     detectAccount: detectAccount,
     autoInvestAndFill: autoInvestAndFill,
+    pausePlans: pausePlans,
+    findSubmitButton: findSubmitButton,
     findChaseModal: findChaseModal,
     findFieldInputs: findFieldInputs,
     describeFieldInput: describeFieldInput,
