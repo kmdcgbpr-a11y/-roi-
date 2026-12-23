@@ -173,7 +173,7 @@ else:
     RES_DIR = BASE_DIR
 SNAP_PATH = os.path.join(BASE_DIR, 'last_state.json')
 EXT_DIR = os.path.join(BASE_DIR, 'extension')
-EXPECTED_EXT_VER = '1.16.0'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
+EXPECTED_EXT_VER = '1.16.1'   # 兜底版本号；实际以同目录 extension/manifest.json 为准
 
 
 def ext_expected_version():
@@ -189,7 +189,7 @@ def ext_expected_version():
 
 
 # ── 版本与 GitHub 更新检测 ──────────────────────────────────────────
-APP_VERSION = '1.16.0'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
+APP_VERSION = '1.16.1'   # 软件版本（GitHub Release 的 tag 与之对应，如 v1.11.0）
 GITHUB_REPO = 'kmdcgbpr-a11y/-roi-'
 GITHUB_RELEASES_URL = 'https://github.com/%s/releases' % GITHUB_REPO
 GITHUB_LATEST_API = 'https://api.github.com/repos/%s/releases/latest' % GITHUB_REPO

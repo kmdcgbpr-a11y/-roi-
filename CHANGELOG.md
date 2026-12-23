@@ -2,6 +2,15 @@
 
 每次升级版本都会同步更新本仓库的源码、发布包并更新本日志；软件启动时会自动检测本仓库最新 **Release** 判断是否有新版本。
 
+## v1.16.1（2026-12-23）
+
+- 软件版本 **1.16.1**，配套 Chrome 扩展 **1.16.1**。
+- **修复：v1.16.0 识别不到直播间（能正常刷新绑定的页面，但无数据上报、软件一直离线）**
+  - 原因：v1.16.0 在 `collectAllInner` 里把旧「勾选网页」逻辑替换成「绑定标签页」逻辑时，删掉了 `let gtitleMap = {}; gtitleMap = await fetchGroupTitleMap(qc);` 的声明。`collectAllInner` 在刷新绑定页面之后调用 `buildAcctGroups(infos, isMon, gtitleMap)` 时抛 `ReferenceError: gtitleMap is not defined`，被 `collectAll` 的外层 `catch (_) {}` 静默吞掉 → 页面被 F5 刷新了，但 `/report` 从未发出，软件判定离线 / 识别不到直播间。
+  - 修复：补回 `gtitleMap` 声明与 `fetchGroupTitleMap(qc)` 调用；`collectAll` 外层 catch 和 `reportAcctGroup` 分组 catch 增加异常回传（`/ack` action=`collect_error` / `collect_group_error`，带错误栈前 600 字），以后采集出错可在软件侧诊断，不再完全静默。
+- 验证：真实 Chrome CDP 回归（`cdp_v1161_report_test.js`）：加载 1.16.1 扩展，触发 report 指令 → 绑定的调控页被采集并收到 `/report`（pages=1、rows>0、monitor=true、bound=true、primaryTabId 正确、extVer=1.16.1）；原有 v1.16.0 全部用例（后端 / 界面 / 真实 Chrome 扫描、重建提交、暂停、标签布局、标签绑定）保持通过。
+- 发布包：`release/千川调控预算监控_v1.16.1.zip`（内含扩展 1.16.1）。
+
 ## v1.16.0（2026-12-23）
 
 - 软件版本 **1.16.0**，配套 Chrome 扩展 **1.16.0**。

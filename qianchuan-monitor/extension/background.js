@@ -339,7 +339,10 @@ async function collectAll(opts) {
   }
   collecting = true;
   collectingSince = Date.now();
-  try { await withTimeout(collectAllInner(want), COLLECT_MAX_MS, 'collectAll'); } catch (_) {}
+  try { await withTimeout(collectAllInner(want), COLLECT_MAX_MS, 'collectAll'); } catch (e) {
+    // v1.16.1：采集异常不再完全静默，回传软件（/ack action=collect_error）便于诊断
+    try { fetch(ACK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'collect_error', error: String((e && e.stack) || e).slice(0, 600), ts: Date.now() }) }).catch(function () {}); } catch (_) {}
+  }
   collecting = false;
   collectingSince = 0;
   if (collectAgain) {
@@ -390,6 +393,9 @@ async function collectAllInner(opts) {
     } catch (_) { return null; }
   };
   const isBoundMon = (x) => { const b = boundOf(x.t.id); return !!(b && b.kind === 'monitor'); };
+  // v1.16.1 修复：补回标签分组名（buildAcctGroups 需要；之前替换勾选逻辑时误删导致采集在刷新后报错不上报）
+  let gtitleMap = {};
+  try { gtitleMap = await fetchGroupTitleMap(qc); } catch (_) {}
 
   // 定时轮次（每 5 分钟一次）：先把每个「已勾选的监控页」F5 刷新，等新页面渲染好再重新探测、采集
   // （未勾选的网页：不刷新、不采集、不改动，只在下面做一次只读探测，上报为候选监控页供勾选）
@@ -424,7 +430,9 @@ async function collectAllInner(opts) {
 
   for (const g of groups) {
     if (mp && mp[bid + '|' + g.acct]) continue;   // 该账号单独暂停了监控
-    try { await reportAcctGroup(bid, g, opts, isMon, boundOf); } catch (_) {}
+    try { await reportAcctGroup(bid, g, opts, isMon, boundOf); } catch (e) {
+      try { fetch(ACK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'collect_group_error', acct: g.acct || '', error: String((e && e.stack) || e).slice(0, 600), ts: Date.now() }) }).catch(function () {}); } catch (_) {}
+    }
   }
 }
 
